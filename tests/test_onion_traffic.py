@@ -6,11 +6,12 @@ from types import SimpleNamespace
 import pytest
 
 from examples.myshop.live import private_lab
-from examples.myshop.live.traffic.onion import evidence
+from examples.myshop.live.traffic.onion import Incomplete, evidence
 from panicless.stream.checkpoint import restore, save
-from panicless.stream.model import ONION_SCOPE, SCOPE, scope_for
+from panicless.stream.model import ONION_SCOPE, SCOPE, State, measure, scope_for
 from panicless.stream.monitor import Monitor
 from panicless.stream.report import dashboard
+from panicless.stream.signals import Event
 
 GOOD = b"<190>Dec 26 13:02:09 myshop: v1|catalog|200|1|0.019"
 
@@ -176,3 +177,48 @@ def test_bootstrap_waits_only_for_initial_signal(monkeypatch):
     with pytest.raises(ValueError, match="Incomplete observation"):
         sample(0)
     assert len(clock) == 64 and not frames
+
+
+@pytest.mark.parametrize("metric", ["latency", "pace"])
+def test_warmup_outlier_reports_the_complete_group_and_stops(monkeypatch, tmp_path, metric):
+    import runpy
+    import sys
+
+    from examples.myshop.live import check_shop
+
+    state = State(scope=ONION_SCOPE)
+
+    def visit(catalog, *, first, ingress):
+        assert first == (state.groups == 0) and ingress == "onion"
+        assert state.groups < 5 and catalog == 10
+        actions = ["home"] * 2 + ["catalog"] * catalog + ["session"] * (13 - catalog)
+        actions += ["login", "checkout", "orders", "export", "logout"]
+        # The same successful actions can arrive with a single atypical timing sample.
+        ms = 94 if metric == "latency" and first else 7
+        duration = 0.53 if metric == "pace" and first else 2.4
+        events = [Event(action=a, status=200, upstream=True, elapsed_ms=ms) for a in actions]
+        state.score(measure(events, duration), 100 + state.groups, continuous=True)
+
+    monkeypatch.setattr(check_shop, "ONION", True)
+    monkeypatch.setitem(sys.modules, "check_shop", check_shop)
+    monkeypatch.setitem(
+        sys.modules,
+        "journey",
+        SimpleNamespace(
+            visit=visit,
+            read=lambda: dict(
+                state=state.model_dump(), delivery="live", storage_ok=True, partial=0
+            ),
+        ),
+    )
+    module = runpy.run_path(str(private_lab.HERE / "onion/stream_check.py"))
+    exercise = module["exercise"]
+    exercise.__globals__["Path"] = lambda _: SimpleNamespace(read_text=lambda: "512")
+    result = exercise()
+    assert state.groups == 5 and state.history[0].phase == "outlier"
+    assert state.excluded == 1 and state.active is None
+    assert result == {"stage": "learning", "cause": "outlier", "groups": 5}
+    assert Incomplete.model_validate(result).model_dump() == result
+    with pytest.raises(ValueError):
+        evidence(tmp_path, result)
+    assert not list(tmp_path.iterdir())

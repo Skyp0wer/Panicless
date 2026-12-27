@@ -29,6 +29,7 @@ def sample(count):
 
 def exercise():
     phases = []
+    sampled = 0
     try:
         stage = "source"
         require(ONION)
@@ -40,6 +41,7 @@ def exercise():
             visit(n, first=index == 1, ingress="onion")
             stage = "delivery"
             state = sample(index)
+            sampled = index
             stage = "counts"
             row = state["history"][-1]
             point = row["values"]["values"]
@@ -49,7 +51,11 @@ def exercise():
             stage = "learning"
             if index == 5:
                 baseline = state["active"]
-                require(baseline["mean"]["values"]["catalog"] == 10)
+                # Five complete groups need not be five accepted groups. A timing
+                # outlier must stop this fixed trial, never seed a partial reference.
+                if baseline is None and any(r["phase"] == "outlier" for r in state["history"]):
+                    return {"stage": stage, "cause": "outlier", "groups": sampled}
+                require(baseline is not None and baseline["mean"]["values"]["catalog"] == 10)
             if index >= 5:
                 require(state["active"] == state["initial"] == baseline)
             stage = "recognition"
@@ -98,7 +104,7 @@ def exercise():
             if isinstance(exc, TimeoutError)
             else ("transport" if isinstance(exc, OSError) else "mismatch")
         )
-        return {"stage": stage, "cause": cause, "groups": len(phases)}
+        return {"stage": stage, "cause": cause, "groups": sampled}
     return {
         "ingress": "onion",
         "groups": state["groups"],

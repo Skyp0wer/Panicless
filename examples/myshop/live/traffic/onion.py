@@ -17,7 +17,7 @@ class Incomplete(Record):
     stage: Literal[
         "source", "delivery", "visit", "counts", "learning", "recognition", "guard", "orders"
     ]
-    cause: Literal["timeout", "transport", "mismatch"]
+    cause: Literal["timeout", "transport", "mismatch", "outlier"]
     groups: int = Field(ge=0, le=9)
 
 
