@@ -41,27 +41,37 @@ def delivery(result: Snapshot):
     )
 
 
+def observation_problems(result: Snapshot) -> list[str]:
+    """Explain the very same delivery and learning checks used by qualification."""
+    state = result.state
+    checks = [
+        (result.total != 10200, "ожидалось 10 200 наблюдений"),
+        (state.groups != 510, "ожидалось 510 полных групп"),
+        (result.delivery != "live", "нет живого потока событий"),
+        (result.guard is not True, "не подтверждена защита выгрузки"),
+        (result.orders_guard is not True, "не подтверждена защита заказов"),
+        (not result.sequenced, "нет нумерации событий"),
+        (not result.storage_ok, "не подтверждено сохранение профиля"),
+        (result.interrupted, "не подтверждена непрерывность наблюдения"),
+    ]
+    problems = [explanation for failed, explanation in checks if failed]
+    for label, count in (
+        ("пауз", result.paused_total),
+        ("некорректных событий", state.invalid),
+        ("перерывов", state.gaps),
+        ("отброшенных событий", state.discarded),
+        ("тревог", state.alerts),
+        ("групп вне обучения", state.excluded),
+        ("сбросов профиля", state.resets),
+        ("событий в неполной группе", result.partial),
+    ):
+        if count:
+            problems.append(f"{label} {count}")
+    return problems
+
+
 def healthy(result: Snapshot) -> bool:
-    return (
-        result.total == 10200
-        and result.state.groups == 510
-        and result.delivery == "live"
-        and result.guard is True
-        and result.orders_guard is True
-        and result.sequenced
-        and not result.paused_total
-        and result.storage_ok
-        and not result.interrupted
-        and not (
-            result.state.invalid
-            or result.state.gaps
-            or result.state.discarded
-            or result.state.alerts
-            or result.state.excluded
-            or result.state.resets
-            or result.partial
-        )
-    )
+    return not observation_problems(result)
 
 
 def main(*, directory=None):
@@ -88,19 +98,33 @@ def main(*, directory=None):
             same_installation(command, info)
             info["stage"] = "завершение стенда"
         success = sum(row["success"] for row in [*report["warmup"], *report["runs"]])
+        require(isinstance(report["complete"], bool) and isinstance(report["within_budget"], bool))
+        problems = observation_problems(result)
+        if success != result.total:
+            problems.append("ответы и наблюдения не совпали")
+        if not report["complete"]:
+            problems.append("не все серии завершены")
         info.update(
             stage="сверка результатов",
             responses=success,
             **delivery(result),
             median_p95_ms=report["median_p95_ms"],
-            complete=bool(success == result.total and healthy(result) and report["complete"]),
+            complete=not problems,
         )
         write_json(base / "traffic.json", info)
         print(
             f"MyShop · ответов {success} · наблюдений {result.total} · "
-            f"групп {result.state.groups} · отклонений {result.state.alerts}"
+            f"групп {result.state.groups} · тревог {result.state.alerts}",
+            flush=True,
         )
-        return 0 if info["complete"] and not proc.returncode else 1
+        if not report["within_budget"]:
+            problems.append("превышен бюджет задержки")
+        if proc.returncode and not problems:
+            problems.append("измеритель вернул ошибку")
+        if problems:
+            print("Проверка каталога не пройдена · " + " · ".join(problems), file=sys.stderr)
+            return 1
+        return 0
     except (OSError, ValueError, subprocess.SubprocessError, KeyError) as exc:
         info["error"] = type(exc).__name__
         write_json(base / "traffic.json", info)

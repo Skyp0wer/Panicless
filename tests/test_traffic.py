@@ -195,11 +195,15 @@ def test_log_format_is_an_allow_list_and_rules_are_not_changed():
         assert "net.unix.max_dgram_qlen: 512" in compose and "network_mode: host" not in compose
 
 
-def benchmark_samples(observations, mode):
+def benchmark_samples(observations, mode, *, slow_group=False):
     m = Monitor(State(scope=SCOPE), 100)
     samples = [m.snapshot(100)]
     for index in range(observations):
-        m.receive(GOOD.replace(b"v1|", b"v2|") + f"|{index + 1}".encode(), 100 + index / 100)
+        frame = GOOD
+        if slow_group and 8 * SIZE <= index < 9 * SIZE:
+            # One anomalous group, long before the final history window.
+            frame = GOOD.replace(b"0.019", b"0.120")
+        m.receive(frame.replace(b"v1|", b"v2|") + f"|{index + 1}".encode(), 100 + index / 100)
     pulse = PULSE.replace(b"pulse", mode).replace(b"v1|", b"v2|")
     m.receive(pulse + f"|{observations + 1}".encode(), 202)
     samples.append(m.snapshot(202))
@@ -208,33 +212,54 @@ def benchmark_samples(observations, mode):
 
 
 @pytest.mark.parametrize(
-    ("observations", "mode", "code"),
+    ("observations", "mode", "scenario", "reason"),
     [
-        (10200, b"pall", 0),
-        (10199, b"pall", 1),
-        (10200, b"guardon", 1),
-        (10200, b"pcsv", 1),
-        (10200, b"porders", 1),
+        (10200, b"pall", "normal", ""),
+        (10199, b"pall", "normal", "ответы и наблюдения не совпали"),
+        (10200, b"guardon", "normal", "защита"),
+        (10200, b"pcsv", "normal", "защита заказов"),
+        (10200, b"porders", "normal", "защита выгрузки"),
+        (10200, b"pall", "slow", "групп вне обучения 1"),
+        (10200, b"pall", "budget", "превышен бюджет задержки"),
+        (10200, b"pall", "incomplete", "не все серии завершены"),
+        (10200, b"pall", "failed", "измеритель вернул ошибку"),
+    ],
+    ids=[
+        "complete",
+        "short",
+        "legacy",
+        "csv-only",
+        "orders-only",
+        "excluded",
+        "budget",
+        "unfinished",
+        "failed",
     ],
 )
 def test_benchmark_preserves_partial_totals_and_reports_incomplete(
-    observations, mode, code, tmp_path, monkeypatch
+    observations, mode, scenario, reason, tmp_path, monkeypatch, capsys
 ):
     from contextlib import nullcontext
 
     from bench import traffic
 
-    samples = benchmark_samples(observations, mode)
+    samples = benchmark_samples(observations, mode, slow_group=scenario == "slow")
+    if scenario == "slow":
+        state = samples[-1].state
+        assert state.excluded == 1 and state.alerts == 0 and state.learned == 509
+        assert all(w.learned for w in state.history)
 
     def command(*args, timeout):
         assert args == ("run", "--rm", "--no-deps", "-T", "measure") and timeout == 300
         data = {
-            "complete": True,
-            "median_p95_ms": {"B": 4.1, "C": 4.2},
+            "complete": scenario != "incomplete",
+            "within_budget": scenario != "budget",
+            "median_p95_ms": {"B": 4.1, "C": 10.1 if scenario == "budget" else 4.2},
             "warmup": [{"success": 100}] * 2,
             "runs": [{"success": 1000}] * 10,
         }
-        return SimpleNamespace(returncode=0, stdout=json.dumps(data))
+        failed = scenario in ("budget", "incomplete", "failed")
+        return SimpleNamespace(returncode=int(failed), stdout=json.dumps(data))
 
     assert samples[0].total == 0
     monkeypatch.setattr(traffic, "ROOT", tmp_path)
@@ -243,10 +268,19 @@ def test_benchmark_preserves_partial_totals_and_reports_incomplete(
     monkeypatch.setattr(traffic, "isolated", lambda: nullcontext(command))
     monkeypatch.setattr(traffic, "observed", lambda _: samples.pop(0))
     monkeypatch.setattr(traffic, "same_installation", lambda *_: None)
-    assert traffic.main() == code
+    assert traffic.main() == int(bool(reason))
+    output = capsys.readouterr()
+    assert "тревог 0" in output.out
+    if reason:
+        assert reason in output.err and "Проверка каталога не пройдена" in output.err
+    else:
+        assert not output.err
     (path,) = tmp_path.glob("reports/measurements/*/traffic.json")
     data = json.loads(path.read_text())
     assert data["responses"] == 10200 and data["received"] == observations
-    assert data["partial"] == observations % 20 and data["complete"] is (code == 0)
+    assert data["partial"] == observations % 20
+    # Completeness of measurements and a latency budget failure are separate.
+    assert data["complete"] is (not reason or scenario in ("budget", "failed"))
+    assert data["excluded"] == int(scenario == "slow")
     saved = Snapshot.model_validate_json((path.parent / "snapshot.json").read_bytes())
     assert saved.total == observations
