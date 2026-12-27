@@ -64,7 +64,7 @@ uv run --frozen ruff check .
 uv run --frozen ruff format --check .
 uv run --frozen python -m examples.acceptance
 uv run --frozen python -m pytest -q tests/test_updates.py
-uv build
+uv build --build-constraints bench/build-constraints.txt --require-hashes
 ```
 
 Последний набор тестов подписи использует одноразовые ключи во временном каталоге. Процедура не читает пользовательский ключ и не обращается к агенту. Для изменений стенда или транспорта повторите [полную приёмку](docs/MYSHOP.md#один-запуск-для-приёмки). Проблемы безопасности обсуждайте по [приватной процедуре](SECURITY.md).

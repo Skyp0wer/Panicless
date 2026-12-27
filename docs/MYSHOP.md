@@ -222,7 +222,7 @@ uv run --frozen python -m examples.myshop
 uv run --frozen python -m pytest -q
 uv run --frozen ruff check .
 uv run --frozen ruff format --check .
-uv build
+uv build --build-constraints bench/build-constraints.txt --require-hashes
 ```
 
 Первая команда сравнивает A и B в памяти. Результат сверяется с [эталоном B](../tests/expected/myshop-B.json). Дальнейшие проверки и ограничения релиза перечислены в [условиях приёмки](ACCEPTANCE.md#решение-о-выпуске).
