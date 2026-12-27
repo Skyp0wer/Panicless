@@ -97,8 +97,11 @@ class Service:
         return data
 
     def login(self, role):
+        previous = self.cookie
         require(
-            json.loads(self.req("/session", body={"role": role}))["role"] == role and self.cookie,
+            json.loads(self.req("/session", body={"role": role}))["role"] == role
+            and self.cookie != previous
+            and re.fullmatch(re.escape(self.name) + r"_session=[0-9a-f]{64}", self.cookie),
             "No demo session",
         )
 

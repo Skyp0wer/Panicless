@@ -17,7 +17,7 @@ function send(res, status, value, headers = {}) {
 
 function session(req) {
   const found = (req.headers.cookie || "").split(";").map(x => x.trim())
-                    .filter(x => /^tasks_session=[A-Za-z0-9_-]{43}$/.test(x));
+                    .filter(x => /^tasks_session=[a-f0-9]{64}$/.test(x));
   return found.length === 1 ? found[0].split("=")[1] : "";
 }
 
@@ -64,7 +64,7 @@ async function run(req, res) {
     if (!roles.includes(data.role)) return send(res,422,{});
     sessions.delete(cookie);
     if (sessions.size >= 128) return send(res,503,{});
-    const token = randomBytes(32).toString("base64url");
+    const token = randomBytes(32).toString("hex");
     sessions.set(token,data.role);
     return send(res,200,{role:data.role},{"Set-Cookie":
       "tasks_session="+token+"; Path=/; Max-Age=900; HttpOnly; SameSite=Strict"});

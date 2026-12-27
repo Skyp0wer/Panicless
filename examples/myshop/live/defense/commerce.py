@@ -2,6 +2,7 @@
 
 import csv
 import json
+import re
 from contextlib import closing
 from http.cookies import SimpleCookie
 from io import StringIO
@@ -112,7 +113,7 @@ class Cart:
         row, headers, data = self.request(role + ".login", "/api/login", {"role": role})
         jar = SimpleCookie(headers.get("Set-Cookie", ""))
         token = jar.get("myshop_session")
-        if token and token.value:
+        if token and re.fullmatch(r"[a-f0-9]{64}", token.coded_value):
             self.cookie = f"{token.key}={token.coded_value}"
             row["body_ok"] = data == {"role": role}
 

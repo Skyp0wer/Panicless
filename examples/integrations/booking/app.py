@@ -62,7 +62,8 @@ async def login(data: Login, response: Response, request: Request):
     SESSIONS.pop(request.cookies.get(COOKIE), None)
     if len(SESSIONS) >= 128:
         raise HTTPException(503)
-    token = secrets.token_urlsafe(32)
+    # Keep all 32 random bytes, with a restricted alphabet on the shared HTTP path.
+    token = secrets.token_hex(32)
     SESSIONS[token] = data.role
     response.set_cookie(COOKIE, token, httponly=True, samesite="strict", max_age=900)
     return {"role": data.role}

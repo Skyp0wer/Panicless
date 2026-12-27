@@ -35,6 +35,9 @@ def example():
     "case",
     [
         "valid",
+        "legacy",
+        "noncanonical",
+        "bad_length",
         "stale",
         "foreign",
         "bad_id",
@@ -56,7 +59,11 @@ def example():
 )
 def test_installed_demo_never_mixes_role_or_entrance(example, monkeypatch, case):
     deployment, job, report = example
-    session = "myshop_session=" + "x" * 43
+    session = "myshop_session=" + {
+        "legacy": "x" * 43,
+        "bad_length": "a" * 63,
+        "noncanonical": "A" * 64,
+    }.get(case, "abcd0123" * 8)
     calls = []
     logged_in = []
     references = {"viewer": "1" * 32, "manager": "2" * 32}
@@ -121,7 +128,7 @@ def test_installed_demo_never_mixes_role_or_entrance(example, monkeypatch, case)
         report["listeners"][-1]["ok"] = False
         assert demo.run_demo(engine, deployment, job, report).events == []
         assert not calls
-    elif case in ("valid", "failure_seen"):
+    elif case in ("valid", "legacy", "failure_seen"):
         events = demo.run_demo(engine, deployment, job, report).events
         assert [x.data.ingress for x in events] == ["web", "web"]
         assert [x.id for x in events] == list(references.values())
@@ -136,7 +143,7 @@ def test_installed_demo_never_mixes_role_or_entrance(example, monkeypatch, case)
             demo.run_demo(engine, deployment, job, report)
         if case in {"foreign", "stale", "bad_id"}:
             assert not calls
-        elif case != "cookie":
+        elif case not in ("cookie", "noncanonical", "bad_length"):
             assert not logged_in and calls[-1] == "/api/logout"
 
 

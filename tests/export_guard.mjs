@@ -14,7 +14,7 @@ globalThis.ngx = {shared: {myshop_exports: {
         ram.set(k, {value, ttl});
     }
 }}};
-const a = "myshop_session=" + "a".repeat(43);
+const a = "myshop_session=" + "abcd0123".repeat(8);
 const b = "myshop_session=" + "b".repeat(43);
 const req = (session = a) => ({
     method: "GET", uri: "/api/orders/export", rawHeadersIn: [["cookie", session]],
@@ -58,10 +58,19 @@ for (const override of [{upstream_status:""}, {upstream_status:"401"},
     guard.record(r);
 }
 const ambiguous = [req(""), req("myshop_session=x"), req(a + "; " + b),
+                   req("myshop_session=" + "A".repeat(64)), req(a.slice(0, -1)), req(a + "a"),
                    {...req(), rawHeadersIn: [["cookie", a], ["Cookie", b]]},
                    {...req(), rawHeadersIn: []}];
 for (const r of ambiguous) guard.record(denied(r));
 assert.equal(ram.size, 0);
+
+// A running demo keeps its old sessions through a protection update.
+for (let i=0; i<3; i++) guard.record(denied(req(b)));
+const previous = req(b);
+guard.check(previous);
+assert.equal(previous.status, 429);
+pass(req(a));
+ram.clear();
 
 // The three refusals must belong to a single fixed interval.
 guard.record(denied());

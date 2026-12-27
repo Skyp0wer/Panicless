@@ -67,7 +67,8 @@ async def login(data: Login, request: Request, response: Response):
     now = monotonic()
     for key in [key for key, (_, deadline) in sessions.items() if deadline <= now]:
         del sessions[key]
-    token = secrets.token_urlsafe(32)
+    # Keep all 32 random bytes, with a restricted alphabet on the shared HTTP path.
+    token = secrets.token_hex(32)
     sessions[token] = (data.role, now + SESSION_TTL)
     response.set_cookie(
         COOKIE, token, max_age=SESSION_TTL, path="/api", httponly=True, samesite="strict"

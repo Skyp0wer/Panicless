@@ -4,10 +4,9 @@ import json
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from http.cookies import SimpleCookie
 from pathlib import Path
 
-from check_shop import ONION, check_role, export, request, require
+from check_shop import ONION, check_role, export, fresh_session, request, require
 from journey import read, ready
 
 AUDIT = Path("/tmp/myshop-audit.jsonl")
@@ -47,8 +46,7 @@ def guard_mode():
 def login(role, *, cookie=None):
     response, body = request("/api/login", cookie=cookie, payload={"role": role})
     require(json.loads(body) == {"role": role})
-    token = SimpleCookie(response.headers["Set-Cookie"])["myshop_session"]
-    return f"myshop_session={token.coded_value}"
+    return fresh_session(response)
 
 
 def denied(cookie):

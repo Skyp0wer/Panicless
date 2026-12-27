@@ -62,7 +62,7 @@ def check(engine, deployment, ingress, port, role):
         raise ValueError("Wrong demonstration")
     status, h, body = request(port, "/api/login", role=role)
     cookie = _one(h, "Set-Cookie").split(";", 1)[0]
-    if not re.fullmatch(r"myshop_session=[A-Za-z0-9_-]{43}", cookie):
+    if not re.fullmatch(r"myshop_session=(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})", cookie):
         raise ValueError("Test session not established")
     try:
         if status != 200 or unique_json(body) != {"role": role}:

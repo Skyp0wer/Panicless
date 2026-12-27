@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -70,9 +71,8 @@ def reference() -> dict:
     return snapshot(compose, audit="Off")
 
 
-def run_lab(build: str, expected: dict):
-    if build not in ("A", "B", "C"):
-        raise ValueError("Unknown MyShop build")
+@contextmanager
+def temporary_shop():
     project = "panicless-defense-" + uuid4().hex[:12]
 
     def command(*args):
@@ -82,19 +82,27 @@ def run_lab(build: str, expected: dict):
             env=isolated.environment(),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=140,
         )
-
-    def read(name):
-        return checked(command("exec", "-T", "waf", "cat", "/tmp/" + name))
 
     try:
         checked(command("up", "-d", "--no-build", "waf"))
+        yield command
+    finally:
+        checked(command("down", "--timeout", "2"))
+
+
+def run_lab(build: str, expected: dict):
+    if build not in ("A", "B", "C"):
+        raise ValueError("Unknown MyShop build")
+    with temporary_shop() as command:
+
+        def read(name):
+            return checked(command("exec", "-T", "waf", "cat", "/tmp/" + name))
+
         raw = checked(command("exec", "-T", "shop", "python", "-B", "workload.py", build))
         if snapshot(command, audit="On") != expected:
             raise ValueError("Different lab images or filtering policy")
         return reconcile(
             build, raw, read("defense.trace"), read("defense.audit"), read("shop-controls.jsonl")
         )
-    finally:
-        checked(command("down", "--timeout", "2"))

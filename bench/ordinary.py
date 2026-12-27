@@ -1,0 +1,133 @@
+"""Reconcile routine sessions against the isolated shop, gateway and WAF. No target option."""
+
+import argparse
+import sys
+from collections import Counter
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from pydantic import NonNegativeInt
+
+from examples.myshop.live import isolated
+from examples.myshop.live.defense.evidence import Status, Trace, audits, validate_route
+from examples.myshop.live.defense.lab import checked, reference, snapshot, temporary_shop
+from examples.myshop.live.runner import ROOT, write_json
+from panicless.inputs import unique_json
+from panicless.models import Record
+
+VISITS = 1000
+STEPS = ("login", "checkout", "session", "logout")
+CODES = (200, 201, 200, 200)
+
+
+class Batch(Record):
+    statuses: list[Status]
+    arrivals: NonNegativeInt
+
+
+def reconcile(raw, trace_log, audit_log):
+    result = Batch.model_validate(unique_json(raw))
+    traces = [Trace.model_validate(unique_json(line)) for line in trace_log.splitlines()]
+    records = audits(audit_log)
+    size = VISITS * len(STEPS)
+    if (
+        len(traces) != size
+        or len(result.statuses) != size
+        or len(records) != size
+        or {t.tx for t in traces} != set(records)
+        or result.arrivals != sum(bool(t.upstream) for t in traces)
+    ):
+        raise ValueError("Incomplete visit evidence")
+    failures = Counter()
+    affected = set()
+    for i, trace in enumerate(traces):
+        audit = records[trace.tx]
+        validate_route(trace, audit)
+        if trace.status != result.statuses[i] or trace.op or trace.evidence:
+            raise ValueError("Unrelated transaction")
+        visit, offset = divmod(i, len(STEPS))
+        if trace.status != CODES[offset] or audit.interrupted:
+            affected.add(visit)
+            role = "viewer" if visit % 2 == 0 else "manager"
+            source = "gateway" if audit.interrupted else "app"
+            failures[role, STEPS[offset], trace.status, source] += 1
+    return dict(
+        visits=VISITS,
+        complete_visits=VISITS - len(affected),
+        receipts=size,
+        arrivals=result.arrivals,
+        unexpected=sum(failures.values()),
+        failures=[
+            dict(role=role, step=step, status=status, source=source, count=n)
+            for (role, step, status, source), n in failures.items()
+        ],
+    )
+
+
+def batch(expected):
+    if not isolated.LIVE.get():
+        raise ValueError("Disposable shop required")
+    with temporary_shop() as command:
+        raw = checked(command("exec", "-T", "shop", "python", "-B", "workload.py", "ordinary"))
+        if snapshot(command, audit="On") != expected:
+            raise ValueError("Unexpected lab images or filtering policy")
+        return reconcile(
+            raw,
+            checked(command("exec", "-T", "waf", "cat", "/tmp/defense.trace")),
+            checked(command("exec", "-T", "waf", "cat", "/tmp/defense.audit")),
+        )
+
+
+def run(limit, file):
+    if not isolated.LIVE.get() or limit not in (1, 30):
+        raise ValueError("Disposable shop and a fixed run size required")
+    expected = reference()
+    rows = []
+    data = dict(
+        format="panicless.ordinary.v1", planned=limit, complete=False, ok=False, batches=rows
+    )
+    write_json(file, data)
+    for i in range(1, limit + 1):
+        row = batch(expected)
+        rows.append(row)
+        data["total"] = {
+            key: sum(r[key] for r in rows)
+            for key in ("visits", "complete_visits", "receipts", "arrivals", "unexpected")
+        }
+        print(
+            f"Серия {i}/{limit} · завершено {row['complete_visits']}/{VISITS} · "
+            f"неожиданных ответов {row['unexpected']}",
+            flush=True,
+        )
+        write_json(file, data)
+        if row["unexpected"]:
+            break
+    if reference() != expected:
+        raise ValueError("Changed installation")
+    data.update(
+        complete=len(rows) == limit, ok=len(rows) == limit and data["total"]["unexpected"] == 0
+    )
+    write_json(file, data)
+    return 0 if data["ok"] else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Сверка обычных визитов на временном MyShop", allow_abbrev=False
+    )
+    parser.add_argument(
+        "--extended",
+        action="store_true",
+        help="30 серий по 1 000 визитов, до первой серии с отказами",
+    )
+    args = parser.parse_args()
+    name = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
+    base = ROOT / "reports" / "measurements" / name
+    base.mkdir(mode=0o700, parents=True)
+    file = base / "ordinary.json"
+    print(f"Отчёт · {file}", flush=True)
+    return isolated.execute(lambda: run(30 if args.extended else 1, file))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import re
 import sys
 import time
 from contextlib import closing
@@ -120,12 +121,19 @@ def measure_header(signals, key, response):
     sample["hits"] += int(len(values) == 1 and values[0].strip().lower() == "nosniff")
 
 
+def fresh_session(response):
+    (header,) = response.headers.get_all("Set-Cookie", [])
+    cookies = SimpleCookie(header)
+    (session,) = cookies.values()
+    cookie = f"{session.key}={session.coded_value}"
+    require(re.fullmatch(r"myshop_session=[a-f0-9]{64}", cookie))
+    return cookie
+
+
 def check_role(role, product, build, ingress, *, headers=None, timings=None):
     response, body = request("/api/login", payload={"role": role})
     require(json.loads(body)["role"] == role)
-    cookies = SimpleCookie(response.headers["Set-Cookie"])
-    (session,) = cookies.values()
-    cookie = f"{session.key}={session.coded_value}"
+    cookie = fresh_session(response)
     try:
         purchase = {"product_id": product["id"], "quantity": 2}
         if timings is not None:

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
@@ -82,15 +82,11 @@ def measure(case):
         return result
 
 
-def collect_all(build):
+@contextmanager
+def application(build):
     require_isolation()
     if build not in ("A", "B", "C"):
         raise ValueError("Unknown demo build")
-    from cases import CASES
-    from check_shop import collect
-    from commerce import Cart
-    from control import measure_all
-
     # Only the server process may enable the existing negative-control build B.
     # The independent test client always uses the WAF in web mode.
     args = [
@@ -115,24 +111,7 @@ def collect_all(build):
     ) as server:
         try:
             ready(server)
-            readings = {case.key: measure(case) for case in CASES}
-            app, code = collect()
-            commerce = Cart().run(build)
-            controls = measure_all()
-            counts = Counter(ARRIVALS.read_text().splitlines())
-            for reading in [*readings.values(), *commerce.values()]:
-                reading["arrivals"] = counts.pop(reading["id"], 0)
-            business = counts.pop("shop", 0)
-            if counts != Counter(op["id"] for op in controls if op["status"] == 200):
-                raise ValueError("Unexpected application receipts")
-            return dict(
-                application=app,
-                code=code,
-                controls=controls,
-                readings=readings,
-                commerce=commerce,
-                business_arrivals=business,
-            )
+            yield
         finally:
             server.terminate()
             with suppress(subprocess.TimeoutExpired):
@@ -141,5 +120,63 @@ def collect_all(build):
                 server.kill()
 
 
+def collect_all(build):
+    with application(build):
+        from cases import CASES
+        from check_shop import collect
+        from commerce import Cart
+        from control import measure_all
+
+        readings = {case.key: measure(case) for case in CASES}
+        app, code = collect()
+        commerce = Cart().run(build)
+        controls = measure_all()
+        counts = Counter(ARRIVALS.read_text().splitlines())
+        for reading in [*readings.values(), *commerce.values()]:
+            reading["arrivals"] = counts.pop(reading["id"], 0)
+        business = counts.pop("shop", 0)
+        if counts != Counter(op["id"] for op in controls if op["status"] == 200):
+            raise ValueError("Unexpected application receipts")
+        return dict(
+            application=app,
+            code=code,
+            controls=controls,
+            readings=readings,
+            commerce=commerce,
+            business_arrivals=business,
+        )
+
+
+def ordinary():
+    """Only the fixed C workflow. No local or remote address can be supplied."""
+    with application("C"):
+        from check_shop import fresh_session, request, require
+
+        statuses = []
+        for i in range(1000):
+            role = "viewer" if i % 2 == 0 else "manager"
+            logged, body = request("/api/login", payload={"role": role})
+            require(json.loads(body) == {"role": role})
+            cookie = fresh_session(logged)
+            statuses.append(logged.status)
+            purchase = {"product_id": 1, "quantity": 2}
+            for path, data in (("/api/orders", purchase), ("/api/me", None), ("/api/logout", {})):
+                response, body = request(
+                    path, cookie=cookie, payload=data, expected=range(100, 600)
+                )
+                statuses.append(response.status)
+                if path == "/api/orders" and response.status == 201:
+                    order = json.loads(body)
+                    require(all(order.get(k) == v for k, v in purchase.items()))
+                if path == "/api/me" and response.status == 200:
+                    require(json.loads(body) == {"role": role})
+                if path == "/api/logout" and response.status == 200:
+                    require(json.loads(body) == {"role": None})
+            time.sleep(0.006)
+        arrivals = ARRIVALS.read_text().splitlines()
+        require(set(arrivals) == {"shop"})
+        return dict(statuses=statuses, arrivals=len(arrivals))
+
+
 if __name__ == "__main__":
-    print(json.dumps(collect_all(sys.argv[1])))
+    print(json.dumps(ordinary() if sys.argv[1] == "ordinary" else collect_all(sys.argv[1])))

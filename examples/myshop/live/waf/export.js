@@ -24,7 +24,7 @@ function token(r) {
     if (headers.length !== 1) return "";
     const values = headers[0][1].split(";").map(s => s.trim())
         .filter(s => /^myshop_session(?:\s*=|$)/.test(s));
-    if (values.length !== 1 || !/^myshop_session=[A-Za-z0-9_-]{43}$/.test(values[0])) return "";
+    if (values.length !== 1 || !/^myshop_session=(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/.test(values[0])) return "";
     return values[0];
 }
 
