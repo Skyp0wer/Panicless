@@ -18,7 +18,7 @@ from .. import isolated as acceptance_lab
 from ..defense.lab import checked, reference, running_image, snapshot
 from ..gateway import compose
 from ..runner import write_json
-from .proof import OrderPauseCheck, PauseCheck
+from .proof import OrderPauseCheck, PauseCheck, UnexpectedStep
 
 HERE = Path(__file__).resolve().parent
 
@@ -116,8 +116,19 @@ def artifact(base: Path, name: str, result: Snapshot):
     write_json(base / f"{name}.json", result.model_dump())
 
 
+class BuyerIssue(ValueError):
+    def __init__(self, data):
+        super().__init__("Unexpected response during an ordinary visit")
+        require(isinstance(data, list) and 1 <= len(data) <= 2)
+        self.steps = [UnexpectedStep.model_validate(row).model_dump() for row in data]
+
+
 def policy_test(command, stage: str):
-    raw = checked(command("exec", "-T", "shop", "python", "-B", "safety.py", stage))
+    process = command("exec", "-T", "shop", "python", "-B", "safety.py", stage)
+    if stage == "buyers" and process.returncode == 3:
+        require(len(process.stdout) <= 256)
+        raise BuyerIssue(unique_json(process.stdout))
+    raw = checked(process)
     require(len(raw) <= 1024)
     return unique_json(raw)
 

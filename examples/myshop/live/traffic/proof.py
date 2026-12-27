@@ -40,3 +40,8 @@ class OrderPauseCheck(Record):
         if self.restored != [401, 422]:
             raise ValueError("Both original application decisions must resume")
         return self
+
+
+class UnexpectedStep(Record):
+    step: Literal["login", "catalog", "checkout", "orders", "export", "logout", "other"]
+    status: int = Field(ge=100, le=599)

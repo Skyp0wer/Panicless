@@ -6,7 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from check_shop import ONION, check_role, export, fresh_session, request, require
+from check_shop import ONION, UnexpectedHTTP, check_role, export, fresh_session, request, require
 from journey import read, ready
 
 AUDIT = Path("/tmp/myshop-audit.jsonl")
@@ -255,7 +255,11 @@ if __name__ == "__main__":
         )
     )
     if stage == "buyers":
-        result = ordinary_pair()
+        try:
+            result = ordinary_pair()
+        except UnexpectedHTTP as failure:
+            print(json.dumps(failure.steps()))
+            sys.exit(3)
     elif stage == "cooldown":
         result = cooldown()
     elif stage == "order-cooldown":

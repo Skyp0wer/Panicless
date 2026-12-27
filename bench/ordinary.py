@@ -11,9 +11,10 @@ from pydantic import NonNegativeInt
 from examples.myshop.live import isolated
 from examples.myshop.live.defense.evidence import Status, Trace, audits, validate_route
 from examples.myshop.live.defense.lab import checked, reference, snapshot, temporary_shop
-from examples.myshop.live.runner import ROOT, write_json
+from examples.myshop.live.runner import ROOT
 from panicless.inputs import unique_json
 from panicless.models import Record
+from panicless.stack.settings import SetupError, encode, save_file
 
 VISITS = 1000
 STEPS = ("login", "checkout", "session", "logout")
@@ -29,9 +30,9 @@ def reconcile(raw, trace_log, audit_log):
     result = Batch.model_validate(unique_json(raw))
     traces = [Trace.model_validate(unique_json(line)) for line in trace_log.splitlines()]
     records = audits(audit_log)
-    size = VISITS * len(STEPS)
+    size = len(traces)
     if (
-        len(traces) != size
+        not VISITS <= size <= VISITS * len(STEPS)
         or len(result.statuses) != size
         or len(records) != size
         or {t.tx for t in traces} != set(records)
@@ -40,17 +41,25 @@ def reconcile(raw, trace_log, audit_log):
         raise ValueError("Incomplete visit evidence")
     failures = Counter()
     affected = set()
+    visit = offset = 0
     for i, trace in enumerate(traces):
         audit = records[trace.tx]
         validate_route(trace, audit)
         if trace.status != result.statuses[i] or trace.op or trace.evidence:
             raise ValueError("Unrelated transaction")
-        visit, offset = divmod(i, len(STEPS))
         if trace.status != CODES[offset] or audit.interrupted:
             affected.add(visit)
             role = "viewer" if visit % 2 == 0 else "manager"
             source = "gateway" if audit.interrupted else "app"
             failures[role, STEPS[offset], trace.status, source] += 1
+        # After a refused login no credential exists for the other three steps.
+        if offset == len(STEPS) - 1 or (offset == 0 and trace.status != 200):
+            visit += 1
+            offset = 0
+        else:
+            offset += 1
+    if visit != VISITS or offset:
+        raise ValueError("Incomplete visit sequence")
     return dict(
         visits=VISITS,
         complete_visits=VISITS - len(affected),
@@ -78,15 +87,16 @@ def batch(expected):
         )
 
 
-def run(limit, file):
+def initial(limit):
+    return dict(format="panicless.ordinary.v1", planned=limit, complete=False, ok=False, batches=[])
+
+
+def run(data, file):
+    limit = data["planned"]
     if not isolated.LIVE.get() or limit not in (1, 30):
         raise ValueError("Disposable shop and a fixed run size required")
     expected = reference()
-    rows = []
-    data = dict(
-        format="panicless.ordinary.v1", planned=limit, complete=False, ok=False, batches=rows
-    )
-    write_json(file, data)
+    rows = data["batches"]
     for i in range(1, limit + 1):
         row = batch(expected)
         rows.append(row)
@@ -99,16 +109,12 @@ def run(limit, file):
             f"неожиданных ответов {row['unexpected']}",
             flush=True,
         )
-        write_json(file, data)
+        save_file(file, encode(data))
         if row["unexpected"]:
             break
     if reference() != expected:
         raise ValueError("Changed installation")
-    data.update(
-        complete=len(rows) == limit, ok=len(rows) == limit and data["total"]["unexpected"] == 0
-    )
-    write_json(file, data)
-    return 0 if data["ok"] else 1
+    return 0 if len(rows) == limit and data["total"]["unexpected"] == 0 else 1
 
 
 def main():
@@ -123,10 +129,21 @@ def main():
     args = parser.parse_args()
     name = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
     base = ROOT / "reports" / "measurements" / name
-    base.mkdir(mode=0o700, parents=True)
+    data = initial(30 if args.extended else 1)
     file = base / "ordinary.json"
-    print(f"Отчёт · {file}", flush=True)
-    return isolated.execute(lambda: run(30 if args.extended else 1, file))
+    try:
+        base.mkdir(mode=0o700, parents=True)
+        save_file(file, encode(data), create=True)
+        print(f"Отчёт · {file}", flush=True)
+        code = isolated.execute(lambda: run(data, file))
+        # Never publish success before the isolated lab has also been removed.
+        data["complete"] = code in (0, 1) and len(data["batches"]) == data["planned"]
+        data["ok"] = code == 0 and data["complete"]
+        save_file(file, encode(data))
+        return code
+    except (OSError, SetupError):
+        print("Не удалось сохранить отчёт об обычных визитах.", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

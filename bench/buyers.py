@@ -14,6 +14,7 @@ from examples.myshop.live.defense.lab import reference, running_image, snapshot
 from examples.myshop.live.gateway import compose
 from examples.myshop.live.runner import ROOT, write_json
 from examples.myshop.live.traffic.runner import (
+    BuyerIssue,
     isolated,
     policy_test,
     require,
@@ -160,6 +161,8 @@ def main():
         measure(info)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         info["error"] = type(error).__name__
+        if isinstance(error, BuyerIssue):
+            info["unexpected_http"] = error.steps
         print(f"Не завершён этап «{info['stage']}».", file=sys.stderr)
     write_json(base / "buyers.json", info)
     if not info["complete"]:

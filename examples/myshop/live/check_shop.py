@@ -33,6 +33,25 @@ def require(condition):
         raise ValueError("Invalid shop response or audit record")
 
 
+class UnexpectedHTTP(ValueError):
+    """Fixed labels and HTTP codes only. A failed logout must not hide a failed checkout."""
+
+    def __init__(self, path, post, status):
+        super().__init__("Unexpected MyShop status")
+        step = {
+            "/api/login": "login",
+            "/api/products": "catalog",
+            "/api/orders": "checkout" if post else "orders",
+            "/api/orders/export": "export",
+            "/api/logout": "logout",
+        }.get(path, "other")
+        self.sample = {"step": step, "status": status}
+
+    def steps(self):
+        first = self.__context__
+        return ([first.sample] if isinstance(first, UnexpectedHTTP) else []) + [self.sample]
+
+
 def request(path, *, cookie=None, payload=None, expected=(200,)):
     headers = {"Cookie": cookie} if cookie else {}
     if payload is not None:
@@ -44,7 +63,8 @@ def request(path, *, cookie=None, payload=None, expected=(200,)):
         if not LAB:
             require(response.headers.get("X-Panicless-Proxy") == "modsecurity-crs/4.32.0")
         require("X-Panicless-Blocked-Operation" not in response.headers)
-        require(response.status in expected)
+        if response.status not in expected:
+            raise UnexpectedHTTP(path, payload is not None, response.status)
         return response, response.read()
 
 
