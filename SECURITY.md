@@ -6,9 +6,9 @@
 
 ## Как отправить приватное сообщение
 
-1. Войдите в GitHub и откройте [Security в Skyp0wer/Panicless](https://github.com/Skyp0wer/Panicless/security).
-2. Нажмите **Report a vulnerability**. Откроется [приватная форма GitHub](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately).
-3. Укажите версию, компонент, условия, ожидаемое и наблюдаемое поведение. Достаточно небольшого обезличенного примера.
+1. Войдите в GitHub и откройте [приватную форму Panicless](https://github.com/Skyp0wer/Panicless/security/advisories/new). Она также доступна по кнопке **Report a vulnerability** на [вкладке Security](https://github.com/Skyp0wer/Panicless/security).
+2. Укажите версию, компонент, условия, ожидаемое и наблюдаемое поведение. Достаточно небольшого обезличенного примера.
+3. Перед отправкой убедитесь, что в форме выбран репозиторий `Skyp0wer/Panicless`. [Как GitHub обрабатывает приватные сообщения](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately).
 
 Приём приватных сообщений включён. Если кнопка недоступна, запросите у владельца способ закрытой связи без описания находки. Не публикуйте детали в Issues, комментариях или pull request. Не прикладывайте базу SQLite, профиль трафика, учётные данные, реальные запросы и заказы, адреса onion или журналы сторонних сервисов.
 

@@ -89,7 +89,7 @@ Panicless проверяет заданные правила и наблюдае
 
 ## Сообщить о проблеме безопасности
 
-Откройте [Security](https://github.com/Skyp0wer/Panicless/security) и выберите **Report a vulnerability**. [Что включить в приватное сообщение](SECURITY.md).
+[Сообщить приватно через GitHub](https://github.com/Skyp0wer/Panicless/security/advisories/new). [Какие сведения приложить](SECURITY.md). Не публикуйте детали уязвимости в Issues.
 
 ## Лицензия
 

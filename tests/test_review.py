@@ -1,6 +1,7 @@
 """Synthetic classification exercises. No human acceptance is inferred from this file."""
 
 import json
+import re
 
 import pytest
 
@@ -33,7 +34,12 @@ def test_handout_does_not_contain_the_key_or_actual_answers(tmp_path):
     assert "case-07" not in task and "release-184" not in task and "организатора" not in task
     assert (root / "2/Задание.txt").read_text() == task
     assert (root / "2/2.html").read_bytes() != (root / "1/1.html").read_bytes()
-    assert "case-07" in (root / "Организатор.md").read_text()
+    organizer = (root / "Организатор.md").read_text()
+    assert "case-07" in organizer
+    # The copy may be outside the source tree. Relative links must travel with it.
+    for link in re.findall(r"\]\(([^)]+)\)", organizer):
+        if not link.startswith(("https://", "#")):
+            assert (root / link.split("#", 1)[0]).is_file(), link
     form = root / "phone.json"
     assert review.main(["--check", str(form)]) == 2
     assert review.main(["--out", str(root)]) == 2
@@ -120,6 +126,9 @@ def test_install_requires_exact_archive_and_independence(tmp_path):
         dict(without_hints=False),
         dict(clean_environment=False),
         dict(python="3.10.2"),
+        dict(python="3.11.14"),
+        dict(docker="27.5.1"),
+        dict(compose="2.19.1"),
         dict(step="up"),
     ):
         form.write_text(json.dumps(sample | change))
