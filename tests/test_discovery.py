@@ -239,7 +239,9 @@ def test_restart_preserves_history_but_expires_recommendation(config):
     m = monitor(config)
     assert assess(config, "web", m.snapshot(101), "protect")["review"]
     saved = State.model_validate_json(m.state.model_dump_json())
-    restarted = Monitor(saved, 105)
+    assert not saved.groups and not saved.discarded and not saved.gaps
+    restarted = Monitor.for_datagrams(saved, 105)
+    assert restarted.state.gaps == 1
     assert restarted.dirty and saved.survey.recovering == 20
     assert saved.survey.actions["5"].allowed == 1
     assert not saved.survey.actions["5"].fresh_allow

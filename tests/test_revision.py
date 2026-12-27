@@ -219,3 +219,12 @@ def test_failed_stop_keeps_transition_recoverable(site, stack, monkeypatch, reas
     assert recovered["change"] == "stopped"
     assert receipt(site) == before and not revision.read(site).pending and not watch.wanted(site)
     assert calls == [before, target]
+
+
+@pytest.mark.parametrize("change", ["updated", "rollback", "recovered", "unchanged", "stopped"])
+def test_refresh_discloses_possible_missed_events_only_while_switching(change, capsys):
+    result = dict(kind="refresh", project="example", ok=True, change=change, listeners=[])
+    cli.print_result(result)
+    assert ("часть событий" in capsys.readouterr().out) == (
+        change in ("updated", "rollback", "recovered")
+    )

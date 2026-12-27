@@ -66,7 +66,7 @@ def isolated(*, disabled: bool = False):
         checked(command("down", "--timeout", "3", "--volumes"))
 
 
-def sample(command, stage: str) -> Snapshot:
+def sample(command, stage: str, *, gaps: int = 0) -> Snapshot:
     raw = checked(command("exec", "-T", "shop", "python", "-B", "journey.py", stage))
     require(len(raw) <= LIMIT)
     result = Snapshot.model_validate(unique_json(raw))
@@ -78,13 +78,14 @@ def sample(command, stage: str) -> Snapshot:
         and result.guard is True
         and result.orders_guard is True
         and result.storage_ok
-        and not (result.state.invalid or result.state.gaps or result.state.discarded)
+        and result.state.gaps == gaps
+        and not (result.state.invalid or result.state.discarded)
     )
     return result
 
 
-def step(command, stage: str, count: int, phase: str, learned: int) -> Snapshot:
-    result = sample(command, stage)
+def step(command, stage: str, count: int, phase: str, learned: int, *, gaps: int = 0) -> Snapshot:
+    result = sample(command, stage, gaps=gaps)
     state = result.state
     require(
         result.total == count * SIZE
@@ -170,8 +171,11 @@ def protection(base: Path, info: dict):
         artifact(base, "cooldown", final)
         info["cooldown"] = decision.model_dump()
         checked(command("restart", "--timeout", "4", "observer"))
-        saved = sample(command, "read")
-        require(saved.state == final.state and saved.recent.paused_total == 0)
+        saved = sample(command, "read", gaps=1)
+        require(
+            saved.state == final.state.model_copy(update={"gaps": 1})
+            and saved.recent.paused_total == 0
+        )
         same_installation(command, info)
         info["subtle"]["total_requests"] = final.total
         info["subtle"]["total_orders"] = final.state.groups
@@ -242,8 +246,11 @@ def precision(base: Path, info: dict):
         )
         artifact(base, "order-cooldown", final)
         checked(command("restart", "--timeout", "4", "observer"))
-        saved = sample(command, "read")
-        require(saved.state == final.state and not saved.recent.paused_total)
+        saved = sample(command, "read", gaps=1)
+        require(
+            saved.state == final.state.model_copy(update={"gaps": 1})
+            and not saved.recent.paused_total
+        )
         same_installation(command, info)
         info["order_cooldown"] = decision.model_dump()
         info["precision"] = dict(
@@ -302,17 +309,19 @@ def exercise(base: Path, info: dict):
         info["reviewed"] = marked.state.reviews[0].index
         info["stage"] = "перезапуск с открытым отклонением"
         checked(command("restart", "--timeout", "4", "observer"))
-        restarted = step(command, "read", 8, "alert", 6)
-        require(restarted.state == marked.state and restarted.minute == 0)
+        restarted = step(command, "read", 8, "alert", 6, gaps=1)
+        require(
+            restarted.state == marked.state.model_copy(update={"gaps": 1}) and restarted.minute == 0
+        )
         info["stage"] = "восстановление"
-        one = step(command, "return", 9, "recovering", 6)
-        two = step(command, "return", 10, "recovered", 6)
+        one = step(command, "return", 9, "recovering", 6, gaps=1)
+        two = step(command, "return", 10, "recovered", 6, gaps=1)
         require(
             one.state.open_alert
             and not two.state.open_alert
             and one.state.active == two.state.active == profile
         )
-        final = step(command, "normal", 11, "normal", 7)
+        final = step(command, "normal", 11, "normal", 7, gaps=1)
         require(final.state.alerts == 1 and final.state.initial == warm.state.initial)
         require(final.state.active != profile and final.state.excluded == 4)
         artifact(base, "resumed", final)
@@ -342,17 +351,17 @@ def exercise(base: Path, info: dict):
             )
         )
         checked(command("start", "observer"))
-        restored = step(command, "read", 11, "normal", 5)
+        restored = step(command, "read", 11, "normal", 5, gaps=2)
         require(
             restored.state.active == warm.state.initial
             and restored.state.resets == 1
             and restored.state.history == final.state.history
         )
         require(restored.state.reviews == marked.state.reviews)
-        repeat = step(command, "shift", 12, "watch", 5)
+        repeat = step(command, "shift", 12, "watch", 5, gaps=2)
         match = repeat.state.neighbor(repeat.state.last, repeat.at)
         require(match == marked.state.reviews[0] and not repeat.state.open_alert)
-        repeated = step(command, "shift", 13, "alert", 5)
+        repeated = step(command, "shift", 13, "alert", 5, gaps=2)
         require(repeated.state.alerts == 2 and repeated.state.open_alert)
         require(repeated.state.neighbor(repeated.state.last, repeated.at) == match)
         artifact(base, "recognized", repeated)

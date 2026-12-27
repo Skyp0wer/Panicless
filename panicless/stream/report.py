@@ -411,7 +411,8 @@ def dashboard(
         "по более ранней истории. Сама тревога никого не блокирует.</p></aside>"
         f"<footer>{ingress} · сборка {escape(build)} · сигнал {source} "
         f"{stamp(s.last_signal)} UTC · "
-        f"разрывов {state.gaps} · пропущено при обработке {state.discarded} · "
-        f"неверных сообщений {state.invalid}. Доставка без гарантии полноты.</footer>"
+        f"перерывов наблюдения {state.gaps} · исключено при обработке {state.discarded} · "
+        f"неверных сообщений {state.invalid}. "
+        "Считаем полученные события. Число пропущенных при перезапуске неизвестно.</footer>"
     )
     return page(f"Трафик {project} · Panicless", f"{project} · Наблюдение", body, styles=STYLES)

@@ -92,14 +92,20 @@ def check(root, previous):
             request(port, "/api/me", 200)
         _, viewer = request(port, "/api/login", 200, {"role": "viewer"})
         request(port, "/api/orders", 201, {"product_id": 1, "quantity": 2}, viewer)
-        reference = trained(command(root, "doctor")["listeners"][0])
+        diagnosed = command(root, "doctor")["listeners"][0]
+        reference = trained(diagnosed)
         start = time.monotonic()
         after = refresh("--build", expected="updated")
         applied = round(time.monotonic() - start, 2)
         current = receipt(site)
         require(before.images["observer"] != current.images["observer"], "No real upgrade")
         require(trained(after) == reference and after["events"], "Lost profile on upgrade")
-        require(trained(refresh(expected="unchanged")) == reference, "Lost on no-op")
+        require(after["gaps"] == diagnosed["gaps"] + 1, "Missing observer restart boundary")
+        unchanged = refresh(expected="unchanged")
+        require(
+            trained(unchanged) == reference and unchanged["gaps"] == after["gaps"],
+            "Changed on no-op",
+        )
         command(root, "mode", "learn")
         start = time.monotonic()
         back = refresh("--rollback", expected="rollback")
@@ -179,6 +185,7 @@ def check(root, previous):
             cycle=["updated", "unchanged", "rollback", "interrupted", "recovered", "updated"],
             groups=8,
             learned_profile_unchanged=True,
+            restart_boundary_counted_once=True,
             open_alert_preserved=True,
             watch_flags=watch["active"]["web"],
             preserved_mode="learn",

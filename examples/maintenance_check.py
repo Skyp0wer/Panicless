@@ -48,6 +48,7 @@ def outcomes(previous, version):
             cycle=["updated", "unchanged", "rollback", "interrupted", "recovered", "updated"],
             groups=8,
             learned_profile_unchanged=True,
+            restart_boundary_counted_once=True,
             open_alert_preserved=True,
             watch_flags=["drift"],
             preserved_mode="learn",

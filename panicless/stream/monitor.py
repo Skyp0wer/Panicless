@@ -125,6 +125,17 @@ class Monitor:
         if state.survey is not None:
             state.survey.interrupt()
 
+    @classmethod
+    def for_datagrams(cls, state: State, now: float) -> Self:
+        """A new socket cannot account for frames sent between two receivers."""
+        monitor = cls(state, now)
+        if state.groups or state.discarded or (state.survey and any(state.survey.hours)):
+            # Sequence numbers are intentionally volatile. Record a boundary, not a
+            # guess at how many requests were missed. Merely reading a profile or
+            # rendering a saved snapshot must never increment the counter.
+            monitor._break(gap=True)
+        return monitor
+
     def _finish_batch(self):
         for event in self.batch:
             if isinstance(event, Cooldown):
@@ -136,7 +147,7 @@ class Monitor:
         self._finish_batch()
         if gap:
             self.guard_at = None
-            self.state.gaps += 1
+            self.state.gaps = min(self.state.gaps + 1, 2**63 - 1)
             if self.state.survey:
                 self.state.survey.interrupt()
         self.continuous = False

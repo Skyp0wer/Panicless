@@ -62,14 +62,16 @@ async def lifespan(app):
     with owner(DIRECTORY) as path, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
         try:
             state = restore(path, PROFILE)
-            if EDGE:
+            monitor = Monitor.for_datagrams(state, now())
+            if EDGE or monitor.dirty:
                 save(path, state.model_dump_json().encode())
+                monitor.dirty = False
         except (ValueError, OSError):
             # Neither silently reset nor overwrite an unreadable checkpoint.
             app.state.monitor = None
             yield
             return
-        monitor = app.state.monitor = Monitor(state, now())
+        app.state.monitor = monitor
         if SOCKET.is_socket():
             SOCKET.unlink()
         receiver.setblocking(False)

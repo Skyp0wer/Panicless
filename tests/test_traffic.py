@@ -9,7 +9,8 @@ import pytest
 from examples.myshop.live import __main__ as live
 from examples.myshop.live.defense.lab import running_image
 from examples.myshop.live.traffic import runner
-from panicless.stream.model import SCOPE, State
+from panicless.stream.checkpoint import restore, save
+from panicless.stream.model import ONION_SCOPE, SCOPE, SIZE, State
 from panicless.stream.monitor import Monitor, Snapshot
 from panicless.stream.report import dashboard
 
@@ -40,6 +41,54 @@ def test_minute_activity_counts_app_and_edge_separately_and_expires():
     assert m.snapshot(160).minute == 3
     assert m.snapshot(180).minute == 0
     assert m.snapshot(180).total == 4
+
+
+@pytest.mark.parametrize("scope", [SCOPE, ONION_SCOPE, "edge.web." + "a" * 64])
+@pytest.mark.parametrize("count", [0, SIZE - 1, SIZE, SIZE + 1])
+def test_socket_restart_marks_one_boundary_without_inventing_requests(scope, count, tmp_path):
+    path = tmp_path / "profile.json"
+    first = Monitor.for_datagrams(State(scope=scope), 10)
+    first.receive(PULSE, 10)
+    for i in range(count):
+        first.receive(GOOD, 11 + i)
+    first.close()
+    previous = first.state.model_copy(deep=True)
+    save(path, previous.model_dump_json().encode())
+    assert previous.gaps == 0
+    assert restore(path, scope) == previous
+    second = Monitor.for_datagrams(restore(path, scope), 40)
+    expected = int(count > 0)
+    assert second.dirty == bool(expected)
+    assert second.state == previous.model_copy(update={"gaps": expected})
+    for _ in range(2):
+        s = second.snapshot(40)
+        assert s.state.gaps == expected and s.interrupted and not s.minute
+        assert s.total == count and not s.partial
+    second.receive(GOOD, 41)
+    assert second.snapshot(41).partial == 1
+    assert second.state.groups == count // SIZE
+    second.close()
+    save(path, second.state.model_dump_json().encode())
+    third = Monitor.for_datagrams(restore(path, scope), 42)
+    assert third.state.gaps == expected + 1 and third.snapshot(42).total == count + 1
+    assert "перерывов наблюдения" in dashboard(third.snapshot(42))
+
+
+def test_socket_restart_is_separate_from_later_sequence_jump():
+    m = Monitor.for_datagrams(State(scope=SCOPE, discarded=3, gaps=4), 10)
+    for index in (55, 56, 59):
+        m.receive(GOOD.replace(b"v1|", b"v2|") + f"|{index}".encode(), 11)
+    row = m.snapshot(11)
+    assert row.state.gaps == 6 and row.total == 6 and row.partial == 1 and row.state.discarded == 5
+    assert not row.state.invalid and not row.state.groups
+    assert "sequence" not in row.state.model_dump_json()
+
+
+def test_socket_restart_at_maximum_gap_count_keeps_checkpoint_readable():
+    state = State(scope=SCOPE, gaps=2**63 - 1, discarded=1)
+    m = Monitor.for_datagrams(state, 20)
+    m.receive(b"invalid", 21)
+    assert State.model_validate_json(m.state.model_dump_json()).gaps == 2**63 - 1
 
 
 def test_bad_recent_sums_are_rejected():
