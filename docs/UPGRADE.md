@@ -11,14 +11,16 @@
 
 Отдельный механизм `policy` для подписанных декларативных правил описан в [руководстве](OPERATIONS.md). Команды обновления не скачивают релизы по сети и не вызывают модель. Подготовка новых образов с `--build` может потребовать доступа к реестру и зависимостям. Используйте окно обслуживания. Сервисы могут перезапускаться, локальные динамические порты могут измениться. Встроенный MyShop держит заказы в памяти. При пересоздании контейнера самого приложения они теряются.
 
+Если обновляете CLI, заранее [подготовьте зависимости](#cli-dependencies). Это можно сделать с работающим магазином.
+
 ## 1. Сохраните состояние
 
 Работайте в каталоге с `panicless.json`. Приостановите фоновые процессы `watch` и `panel`, дождитесь конца импорта. Если важен точный момент среза, приостановите входящий трафик. Команда берёт блокировку управления, но веб-сервисы могут продолжить принимать запросы. Разные профили читаются по очереди из последних сохранённых контрольных точек.
 
 ```sh
-panicless doctor
-panicless journal
-panicless snapshot --out ../copy-before-update --json
+panicless doctor &&
+  panicless journal &&
+  panicless snapshot --out ../copy-before-update --json
 ```
 
 Сохраните выданный `sha256` отдельно в доверенном месте. Защитите копию как приватные данные и перенесите её на независимый носитель. Контрольная сумма выявляет несоответствие доверенному значению. Сама папка не шифруется.
@@ -31,33 +33,66 @@ panicless snapshot --out ../copy-before-update --json
 
 Нужны доверенная базовая версия Panicless с командой `upgrade`, Python 3.12+, [uv](https://docs.astral.sh/uv/reference/cli/) и `/usr/bin/ssh-keygen` с поддержкой [подписания и проверки файлов](https://man.openbsd.org/ssh-keygen.1). Работайте в личном каталоге. Вариант установки из архива оставляет базовую команду доступной даже после возврата на старую версию. Не подменяйте её новой командой до проверки.
 
+<a id="cli-dependencies"></a>
+### Подготовьте зависимости до окна обслуживания
+
+`upgrade apply` и `upgrade rollback` создают новые окружения без доступа к сети. Успешного `uv sync --frozen` и работающей `.venv` может оказаться недостаточно. Понадобятся зависимости из [списка с хешами](../bench/requirements.txt) **той базовой версии, которой запускаете `upgrade`**. Сами образы Docker и подписанные пакеты Panicless подготовьте отдельно.
+
+**На той же машине.** Из корня доверенных исходников базовой версии с готовой `.venv` выполните при доступной сети
+
+```sh
+PREP=$(mktemp -d "${TMPDIR:-/tmp}/panicless-cli.XXXXXXXX") &&
+  uv venv --python "$PWD/.venv/bin/python" "$PREP/check" &&
+  uv pip install --python "$PREP/check/bin/python" --require-hashes \
+    --only-binary=:all: --no-deps -r bench/requirements.txt &&
+  uv pip check --offline --python "$PREP/check/bin/python"
+```
+
+Установка в отдельное окружение заполняет кэш uv. Для обновления используйте того же пользователя, тот же Python и тот же кэш. До завершения проверки и возможного отката сохраните кэш.
+
+**Для изолированной машины.** Вместо кэша подготовьте папку с зависимостями на машине с такой же версией Python, ОС и архитектурой. Из того же корня выполните команды ниже. Нужен Python с `venv` и `ensurepip` для [скачивания проверяемых пакетов](https://pip.pypa.io/en/stable/cli/pip_download/).
+
+```sh
+PREP=$(mktemp -d "${TMPDIR:-/tmp}/panicless-cli.XXXXXXXX") &&
+  .venv/bin/python -m venv "$PREP/tool" &&
+  "$PREP/tool/bin/python" -m pip download --only-binary=:all: \
+    --no-deps --require-hashes -r bench/requirements.txt --dest "$PREP/wheels" &&
+  printf '%s\n' "$PREP/wheels"
+```
+
+Перенесите только папку `wheels` из этого временного каталога. Задайте `DEPS` равным её абсолютному пути на целевой машине. Добавьте `--wheelhouse "$DEPS"` **к обеим командам** `upgrade apply` и `upgrade rollback`. Храните папку отдельно от подписанного комплекта. При отсутствии совместимого wheel остановитесь и подготовьте его на подходящей системе.
+
+### Проверьте подпись и переключите версию
+
 Издатель кладёт **один** подготовленный [wheel](https://packaging.python.org/en/latest/specifications/binary-distribution-format/) в новый каталог. Пример для издателя, где `WHEEL` указывает на этот файл, а `SIGNING_KEY` на закрытый ключ вне проекта.
 
 ```sh
-panicless upgrade manifest --wheel "$WHEEL"
-ssh-keygen -Y sign -f "$SIGNING_KEY" -n panicless-release-v1 "$(dirname "$WHEEL")/release.json"
+panicless upgrade manifest --wheel "$WHEEL" &&
+  ssh-keygen -Y sign -f "$SIGNING_KEY" -n panicless-release-v1 "$(dirname "$WHEEL")/release.json"
 ```
 
 До создания манифеста и при проверке поставки Panicless сверяет [внутренний список файлов RECORD](https://packaging.python.org/en/latest/specifications/binary-distribution-format/) с архивом. Для собственных пакетов используется SHA-256, каждой записи соответствует размер и хеш файла. Строка самого `RECORD` остаётся без размера и хеша. Эта сверка выявляет ошибки упаковки. Происхождение файла подтверждайте отдельно.
 
 Получателю нужны wheel, `release.json` и `release.json.sig`. Закрытый ключ остаётся у издателя. Независимо получите и сверьте открытый ключ Ed25519. Не принимайте ключ из непроверенного каталога вместе с пакетом. Отпечаток в выводе Panicless — SHA-256 нормализованной строки `ssh-ed25519 …` без комментария. В комплекте нет заранее доверенного ключа. В тесте используется только временная пара.
 
-Получатель указывает пути `PUBLIC_KEY` и `BUNDLE`. Издатель фиксируется на весь каталог версий. При смене ключа выполните независимую проверку и создайте отдельный каталог через `--home`.
+Получатель возвращается в каталог установки с `panicless.json` и задаёт абсолютные пути `PUBLIC_KEY` и `BUNDLE`. Из этого каталога выполняйте все следующие команды, в том числе откат. Издатель фиксируется на весь каталог версий. При смене ключа выполните независимую проверку и создайте отдельный каталог через `--home`.
 
 ```sh
-panicless upgrade trust --public-key "$PUBLIC_KEY"
-panicless upgrade inspect --bundle "$BUNDLE"
+panicless upgrade trust --public-key "$PUBLIC_KEY" &&
+  panicless upgrade inspect --bundle "$BUNDLE"
 ```
 
 Сверьте издателя, предыдущую и следующую версии, хеш wheel и показанный код. Введите этот код в `APPROVAL`. Он меняется вместе с текущей установкой или предложенным файлом. Проверка повторяется при применении. Другой издатель, повреждённый файл, повторная установка активной версии и произвольное понижение версии отклоняются.
 
 ```sh
-panicless upgrade apply --bundle "$BUNDLE" --approve "$APPROVAL"
-panicless upgrade status
-./.panicless-runtime/current/bin/panicless catalog
+panicless upgrade apply --bundle "$BUNDLE" --approve "$APPROVAL" &&
+  panicless upgrade status &&
+  ./.panicless-runtime/current/bin/panicless catalog
 ```
 
-Команда устанавливает зависимости из кэша uv по списку хешей из доверенной версии, которая запускает `upgrade`. Можно передать `--wheelhouse ПАПКА` с подходящими локальными wheel в `apply` и `rollback`. Нужен комплект для текущего Python, системы и архитектуры. Новый каталог [виртуального окружения](https://docs.python.org/3/library/venv.html) создаётся сразу по окончательному пути. Перед переключением проверяются файлы, версия, совместимость зависимостей, каталог пакетов и пробный отчёт. Затем одним переименованием меняется ссылка `current`. Параметр `--home ПАПКА` задаёт другой каталог для всей последовательности команд `upgrade`.
+Если используете локальный комплект, замените команду применения на `panicless upgrade apply --wheelhouse "$DEPS" --bundle "$BUNDLE" --approve "$APPROVAL"`. При прерывании сначала выполните `panicless upgrade status` через базовую версию. Если новая версия уже выбрана, проверьте её командой `catalog`. Если осталась прежняя, проверьте зависимости и свободное место, повторите `inspect` и сверьте код перед применением.
+
+Новый каталог [виртуального окружения](https://docs.python.org/3/library/venv.html) создаётся сразу по окончательному пути. Перед переключением проверяются файлы, версия, совместимость зависимостей, каталог пакетов и пробный отчёт. Затем одним переименованием меняется ссылка `current`. Параметр `--home ПАПКА` задаёт другой каталог для всей последовательности команд `upgrade`.
 
 Для каталога версий выберите раздел, на котором разрешён запуск программ. На файловой системе с `noexec` файл запуска недоступен даже при правах `0700`.
 
@@ -68,9 +103,9 @@ panicless upgrade status
 Из каталога установки вызовите новую команду явно. Для готовых локальных образов уберите `--build`.
 
 ```sh
-./.panicless-runtime/current/bin/panicless refresh --build
-./.panicless-runtime/current/bin/panicless doctor
-./.panicless-runtime/current/bin/panicless watch --once
+./.panicless-runtime/current/bin/panicless refresh --build &&
+  ./.panicless-runtime/current/bin/panicless doctor &&
+  ./.panicless-runtime/current/bin/panicless watch --once
 ```
 
 `refresh` требует совпадения настроек. Он проверяет идентификаторы прежних и новых образов, записывает переход до вызова Compose, затем сверяет ответ приложения, контрольное правило, поток и хранилище каждого входа. На действующей установке с теми же настройками `up` при смене образов проходит тот же путь. При обычной ошибке перехода Panicless пробует вернуть и проверить предыдущие сервисы. Отдельное подтверждение прав даёт `deploy`. Для нового разрешения на блокировку после рестарта нужны свежие наблюдения. Действующие настройки владельца сохраняются.
@@ -92,11 +127,13 @@ panicless upgrade status
 Для ручного отката завершённого обновления сначала верните образы, затем CLI. При ошибке отката образов остановитесь и проверьте `doctor`. Версию CLI меняйте только после успешной сверки. Выполняйте только те шаги, которые нужны.
 
 ```sh
-./.panicless-runtime/current/bin/panicless refresh --rollback
-./.panicless-runtime/current/bin/panicless doctor
-panicless upgrade rollback
-panicless upgrade status
+./.panicless-runtime/current/bin/panicless refresh --rollback &&
+  ./.panicless-runtime/current/bin/panicless doctor &&
+  panicless upgrade rollback &&
+  panicless upgrade status
 ```
+
+Для [подготовленной папки зависимостей](#cli-dependencies) используйте `panicless upgrade rollback --wheelhouse "$DEPS"` вместо обычной команды отката CLI.
 
 Откат образов сохраняет последний выпуск приложения и выбранные сейчас режимы. Откат CLI заново проверяет подписанную прежнюю сборку и устанавливает её в отдельное окружение. Он допускает один шаг назад и сохраняет старшую принятую версию. Чтобы снова установить её, заново получите код через `inspect`. Старые каталоги остаются на диске. Полный возврат данных выполняется из отдельной копии. Схема 0 прежней базы переходит в 1 при успешном импорте одной транзакцией. Неизвестная версия отклоняется до записи.
 
@@ -105,17 +142,17 @@ panicless upgrade status
 Задайте `COPY_SHA256` равным доверенной сумме из первого шага. Каталог назначения должен отсутствовать и находиться вне копии.
 
 ```sh
-panicless reinstate --source ../copy-before-update --sha256 "$COPY_SHA256" --to ../restored
-cd ../restored
-panicless journal
+panicless reinstate --source ../copy-before-update --sha256 "$COPY_SHA256" --to ../restored &&
+  cd ../restored &&
+  panicless journal
 ```
 
 Проверьте адрес приложения, сеть и порты. Дайте старой установке завершить работу, если она занимает те же порты. Для повторного запуска используйте нужную доверенную версию CLI.
 
 ```sh
-panicless up --offline
-panicless doctor
-panicless watch --once
+panicless up --offline &&
+  panicless doctor &&
+  panicless watch --once
 ```
 
 `reinstate` ничего не запускает. У восстановленной копии отдельный проект Docker. При первом запуске профили попадают в новые тома до старта наблюдателей. Подмена уже отличающегося профиля запрещена. После успешной проверки сравните выпуск, режимы, число групп и очередь с исходной копией. Только потом верните обычный режим `watch` и панель.
