@@ -34,6 +34,9 @@ def ready():
 def visit(catalog, *, first=False, ingress="web"):
     # 15 successful reads + the existing five-step manager journey, including
     # an actual order and verified CSV. Only the mix of the reads varies.
+    # Tor circuit setup can briefly dominate the elapsed time of a short
+    # burst. Pace the synthetic reads, leaving the observer's real clock alone.
+    pause = 0.2 if ingress == "onion" else 0.025
     product = None
     paths = ["/"] * 2 + ["/api/products"] * catalog + ["/api/me"] * (13 - catalog)
     for index, path in enumerate(paths):
@@ -51,7 +54,7 @@ def visit(catalog, *, first=False, ingress="web"):
             product = json.loads(body)[0]
         if path == "/api/me":
             require(json.loads(body) == {"role": None})
-        time.sleep(0.025)
+        time.sleep(pause)
     require(check_role("manager", product, "C", ingress)["decision"] == "allow")
 
 

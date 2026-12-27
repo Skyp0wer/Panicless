@@ -1,9 +1,10 @@
 """Inside the private namespace, keep the full learner state local and ephemeral."""
 
+import json
 import time
 from pathlib import Path
 
-from check_shop import ONION, require
+from check_shop import ONION, request, require
 from journey import read, visit
 
 SCOPE = "myshop.local.onion.C.shop-control-v1.stream-v1"
@@ -27,6 +28,17 @@ def sample(count):
     raise ValueError("Incomplete observation")
 
 
+def prepare():
+    """Let the private Tor circuits settle without feeding the business profile."""
+    require(ONION)
+    require(not sample(0)["active"])
+    for _ in range(10):
+        time.sleep(1)
+        _, body = request("/health")
+        require(json.loads(body) == {"build": "C", "ingress": "onion"})
+    require(not sample(0)["active"])
+
+
 def exercise():
     phases = []
     sampled = 0
@@ -34,7 +46,7 @@ def exercise():
         stage = "source"
         require(ONION)
         require(Path("/proc/sys/net/unix/max_dgram_qlen").read_text().strip() == "512")
-        require(not sample(0)["active"])
+        prepare()
         baseline = None
         for index, n in enumerate([10] * 5 + [1, 1, 10, 10], 1):
             stage = "visit"

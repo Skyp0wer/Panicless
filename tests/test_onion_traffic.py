@@ -187,6 +187,11 @@ def test_warmup_outlier_reports_the_complete_group_and_stops(monkeypatch, tmp_pa
     from examples.myshop.live import check_shop
 
     state = State(scope=ONION_SCOPE)
+    calls = []
+
+    def health(path):
+        calls.append(path)
+        return None, b'{"build":"C","ingress":"onion"}'
 
     def visit(catalog, *, first, ingress):
         assert first == (state.groups == 0) and ingress == "onion"
@@ -200,6 +205,7 @@ def test_warmup_outlier_reports_the_complete_group_and_stops(monkeypatch, tmp_pa
         state.score(measure(events, duration), 100 + state.groups, continuous=True)
 
     monkeypatch.setattr(check_shop, "ONION", True)
+    monkeypatch.setattr(check_shop, "request", health)
     monkeypatch.setitem(sys.modules, "check_shop", check_shop)
     monkeypatch.setitem(
         sys.modules,
@@ -214,7 +220,9 @@ def test_warmup_outlier_reports_the_complete_group_and_stops(monkeypatch, tmp_pa
     module = runpy.run_path(str(private_lab.HERE / "onion/stream_check.py"))
     exercise = module["exercise"]
     exercise.__globals__["Path"] = lambda _: SimpleNamespace(read_text=lambda: "512")
+    exercise.__globals__["time"] = SimpleNamespace(sleep=lambda _: None)
     result = exercise()
+    assert calls == ["/health"] * 10
     assert state.groups == 5 and state.history[0].phase == "outlier"
     assert state.excluded == 1 and state.active is None
     assert result == {"stage": "learning", "cause": "outlier", "groups": 5}
@@ -222,3 +230,67 @@ def test_warmup_outlier_reports_the_complete_group_and_stops(monkeypatch, tmp_pa
     with pytest.raises(ValueError):
         evidence(tmp_path, result)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("ingress, interval", [("web", 0.025), ("onion", 0.2)])
+def test_fixed_read_mix_and_spacing(monkeypatch, ingress, interval):
+    import runpy
+    import sys
+
+    from examples.myshop.live import check_shop
+
+    calls, intervals = [], []
+
+    def request(path):
+        calls.append(path)
+        return None, b'[{"id":7}]' if path == "/api/products" else b'{"role":null}'
+
+    def order(role, product, build, entry):
+        assert (role, product, build, entry) == ("manager", {"id": 7}, "C", ingress)
+        return {"decision": "allow"}
+
+    monkeypatch.setitem(sys.modules, "check_shop", check_shop)
+    monkeypatch.setattr(check_shop, "request", request)
+    monkeypatch.setattr(check_shop, "check_role", order)
+    monkeypatch.setitem(sys.modules, "control", SimpleNamespace(measure_all=None))
+    visit = runpy.run_path(str(private_lab.HERE / "traffic/journey.py"))["visit"]
+    visit.__globals__["time"] = SimpleNamespace(sleep=intervals.append)
+    for count in (10, 1):
+        calls.clear()
+        intervals.clear()
+        visit(count, ingress=ingress)
+        assert calls == ["/"] * 2 + ["/api/products"] * count + ["/api/me"] * (13 - count)
+        assert intervals == [interval] * 15
+
+
+def test_onion_prepare_checks_the_listener_and_rejects_training_data(monkeypatch):
+    import runpy
+    import sys
+
+    from examples.myshop.live import check_shop
+
+    idle = dict(scope=ONION_SCOPE, invalid=0, gaps=0, discarded=0, groups=0, active=None)
+    monitor = dict(state=idle, delivery="live", storage_ok=True, partial=0)
+    calls = []
+
+    def request(path):
+        calls.append(path)
+        return None, b'{"build":"C","ingress":"web"}'
+
+    monkeypatch.setitem(sys.modules, "check_shop", check_shop)
+    monkeypatch.setattr(check_shop, "ONION", True)
+    monkeypatch.setattr(check_shop, "request", request)
+    monkeypatch.setitem(sys.modules, "journey", SimpleNamespace(read=lambda: monitor, visit=None))
+    prepare = runpy.run_path(str(private_lab.HERE / "onion/stream_check.py"))["prepare"]
+    prepare.__globals__["time"] = SimpleNamespace(sleep=lambda _: None)
+    with pytest.raises(ValueError):
+        prepare()
+    assert calls == ["/health"]
+
+    def nonempty(path):
+        monitor["state"] = idle | {"groups": 1}
+        return None, b'{"build":"C","ingress":"onion"}'
+
+    prepare.__globals__["request"] = nonempty
+    with pytest.raises(ValueError):
+        prepare()
