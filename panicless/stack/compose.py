@@ -43,6 +43,11 @@ class Deployment(Record):
     policies: dict[Ingress, Policy] = Field(default_factory=dict)
     cycle: Cycle | None = None
 
+    def same_example(self, other: Self) -> bool:
+        return self.images.get("app") == other.images.get("app") and self.builds.get(
+            "app"
+        ) == other.builds.get("app")
+
     def scope(self, ingress):
         return profile_key(self.config, ingress, self.cycle)
 

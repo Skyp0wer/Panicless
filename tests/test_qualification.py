@@ -384,8 +384,8 @@ def test_m10_requires_installed_update_and_interrupted_restore(tmp_path):
         gate.controlled(ev, "M10")
 
 
-@pytest.fixture
-def maintained(tmp_path, monkeypatch):
+@pytest.fixture(params=["0.1.1rc1", "0.1.1rc2"])
+def maintained(tmp_path, monkeypatch, request):
     package = dict(
         version=packages.VERSION,
         source_sha256="a" * 64,
@@ -393,7 +393,7 @@ def maintained(tmp_path, monkeypatch):
         wheel_sha256="c" * 64,
         installed=False,
     )
-    old = SimpleNamespace(version="0.1.1rc1", sha256="d" * 64)
+    old = SimpleNamespace(version=request.param, sha256="d" * 64)
 
     def verify(*args, installed=False):
         if installed:
@@ -442,6 +442,11 @@ def maintained(tmp_path, monkeypatch):
         "replay",
         "profile",
         "switch",
+        "gateway",
+        "warm",
+        "cold",
+        "mixed",
+        "guard",
         "session",
         "open_alert",
         "warmup_only",
@@ -475,7 +480,18 @@ def test_m10_reconciles_every_step(maintained, change):
     elif change == "profile":
         data["state"]["onion"] = "protect"
     elif change == "switch":
-        data["refresh"]["different_observer"] = False
+        assert data["refresh"]["different_observer"] == (data["refresh"]["baseline"] != "0.1.1rc2")
+        data["refresh"]["different_observer"] = not data["refresh"]["different_observer"]
+    elif change == "gateway":
+        data["refresh"]["different_gateway"] = False
+    elif change == "warm":
+        data["refresh"]["application_kept_until_stop"] = False
+    elif change == "cold":
+        data["refresh"]["fresh_session_verified"] = False
+    elif change == "mixed":
+        data["refresh"]["incompatible_rollback_rejected"] = False
+    elif change == "guard":
+        data["refresh"]["legacy_guard_verified"] = False
     elif change == "session":
         data["refresh"]["preserved_session"] = False
     elif change == "open_alert":

@@ -9,7 +9,7 @@
 ```sh
 uv venv --python 3.12
 . .venv/bin/activate
-uv pip install /path/to/panicless_release_core-0.1.1rc2-py3-none-any.whl
+uv pip install /path/to/panicless_release_core-0.1.1rc3-py3-none-any.whl
 panicless --version
 panicless preflight
 panicless init --example myshop --yes
@@ -72,3 +72,5 @@ panicless doctor
 ## Что сделать перед обновлением
 
 Создайте `panicless snapshot --out ../copy-before-update --json` и сохраните выданную сумму отдельно. Данные самого приложения резервируются отдельно. [Проверка подписи, смена образов, возврат и восстановление](UPGRADE.md).
+
+Если `doctor --json` показывает `example_update_pending: true`, образ учебного магазина отличается от версии в CLI. [Выберите момент для замены MyShop](UPGRADE.md#myshop-update). Запущенное внешнее приложение владелец обновляет самостоятельно.

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -40,7 +41,7 @@ def interrupt(site):
     with site.lock():
         engine = Engine(site)
         engine.connect()
-        target = engine.prepare(offline=True)
+        target = engine.prepare(offline=True, keep_example=True)
         try:
             # Stop the control process after the Compose change, before HTTP confirmation.
             with patch.object(revision, "report", side_effect=KeyboardInterrupt):
@@ -79,6 +80,7 @@ def check(root, previous):
     def refresh(*args, expected):
         value = command(root, "refresh", *args)
         require(value["change"] == expected, "Unexpected transition")
+        require(value["example_update_pending"] is True, "Missing demo upgrade notice")
         return value["listeners"][0]
 
     try:
@@ -91,6 +93,7 @@ def check(root, previous):
         for _ in range(2 * SIZE):
             request(port, "/api/me", 200)
         _, viewer = request(port, "/api/login", 200, {"role": "viewer"})
+        require(re.fullmatch(r"myshop_session=[A-Za-z0-9_-]{43}", viewer), "Wrong legacy session")
         request(port, "/api/orders", 201, {"product_id": 1, "quantity": 2}, viewer)
         diagnosed = command(root, "doctor")["listeners"][0]
         reference = trained(diagnosed)
@@ -98,14 +101,21 @@ def check(root, previous):
         after = refresh("--build", expected="updated")
         applied = round(time.monotonic() - start, 2)
         current = receipt(site)
-        require(before.images["observer"] != current.images["observer"], "No real upgrade")
+        observer_changed = before.images["observer"] != current.images["observer"]
+        require(observer_changed == (baseline != "0.1.1rc2"), "Unexpected observer transition")
+        require(before.images["gateway"] != current.images["gateway"], "No gateway upgrade")
+        require(before.same_example(current), "Live shop replaced")
         require(trained(after) == reference and after["events"], "Lost profile on upgrade")
-        require(after["gaps"] == diagnosed["gaps"] + 1, "Missing observer restart boundary")
+        require(after["gaps"] == diagnosed["gaps"] + 1, "Missing observation boundary")
         unchanged = refresh(expected="unchanged")
         require(
             trained(unchanged) == reference and unchanged["gaps"] == after["gaps"],
             "Changed on no-op",
         )
+        warm_port = unchanged["ports"]["gateway"]
+        for code in (403, 403, 403, 429):
+            request(warm_port, "/api/orders/export", code, cookie=viewer)
+        request(warm_port, "/api/orders", 200, cookie=viewer)
         command(root, "mode", "learn")
         start = time.monotonic()
         back = refresh("--rollback", expected="rollback")
@@ -170,18 +180,46 @@ def check(root, previous):
             require(not engine.invoke(receipt(site), "ps", "--quiet"), "Still running")
             require(not revision.read(site).pending, "Unfinished rollback")
             require(receipt(site).images == before.images, "Wrong stopped images")
-        resumed = command(root, "up", "--offline")["listeners"][0]
+        cold = command(root, "up", "--offline")
+        require(cold["example_update_pending"] is False, "Previous shop resumed after down")
+        resumed = cold["listeners"][0]
         require(
             trained(resumed) == reference and resumed["mode"] == "learn", "Lost after explicit up"
         )
-        require(receipt(site).images == current.images, "Wrong images after restart")
+        fresh = receipt(site)
+        require(
+            fresh.images["app"] != before.images["app"]
+            and fresh.images == current.images | {"app": fresh.images["app"]},
+            "Wrong images after restart",
+        )
+        latest = resumed["ports"]["gateway"]
+        request(latest, "/api/orders", 401, cookie=viewer)
+        _, buyer = request(latest, "/api/login", 200, {"role": "viewer"})
+        require(re.fullmatch(r"myshop_session=[a-f0-9]{64}", buyer), "Wrong new session")
+        request(latest, "/api/orders", 201, {"product_id": 1, "quantity": 1}, buyer)
+        mixed = command(root, "refresh", "--rollback", expected=2)
+        require(
+            "MyShop" in mixed["error"]
+            and receipt(site) == fresh
+            and not revision.read(site).pending,
+            "An incompatible gateway was allowed to replace a working one",
+        )
+        orders, _ = request(latest, "/api/orders", 200, cookie=buyer)
+        require(len(json.loads(orders)) == 2, "Unexpected cold-start order history")
+        request(latest, "/api/logout", 200, {}, buyer)
+        request(latest, "/api/orders", 401, cookie=buyer)
         return dict(
             ok=True,
             baseline=baseline,
             incomplete_stop_rejected=True,
             stopped_recovery=True,
             explicit_restart=True,
-            different_observer=True,
+            different_observer=observer_changed,
+            different_gateway=True,
+            application_kept_until_stop=True,
+            legacy_guard_verified=True,
+            fresh_session_verified=True,
+            incompatible_rollback_rejected=True,
             cycle=["updated", "unchanged", "rollback", "interrupted", "recovered", "updated"],
             groups=8,
             learned_profile_unchanged=True,

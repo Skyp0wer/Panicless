@@ -15,7 +15,7 @@ from .settings import Listener, Origin, SetupError, Site, initialize
 
 ACTIONS = {
     "preflight": "Проверить Docker, сеть и локальные образы до запуска",
-    "refresh": "Обновить образы или вернуть предыдущие с проверкой сервисов",
+    "refresh": "Обновить защиту или вернуть прежние образы защиты с проверкой сервисов",
     "snapshot": "Сохранить историю, очередь и профили установки",
     "reinstate": "Проверить и восстановить снимок в новый каталог",
     "panel": "Открыть доступ к локальной панели этой установки",
@@ -31,7 +31,7 @@ ACTIONS = {
     "up": "Запустить сервисы и проверить весь локальный путь",
     "doctor": "Проверить приложение, запрет WAF и поступление новых сигналов",
     "status": "Прочитать состояние без запросов к приложению",
-    "down": "Остановить только эту установку",
+    "down": "Остановить установку. Учебный MyShop потеряет заказы и сессии из памяти",
 }
 
 
@@ -281,13 +281,12 @@ def execute(args):
         if action == "proxy":
             return nginx(engine, running, args.ingress, shared=args.shared_network_namespace)
         if action == "up":
-            target = engine.prepare(offline=args.offline)
-            if (
-                running
-                and running.config == target.config
-                and running != target
-                and watch.wanted(site)
-            ):
+            live = running is not None and watch.wanted(site)
+            target = engine.prepare(offline=args.offline, keep_example=live)
+            if running and running.config.application.example and not running.same_example(target):
+                # An interrupted down can leave the in-memory shop running.
+                engine.confirm_down(running)
+            if live and running.config == target.config and running != target:
                 return revision.switch(engine, running, target)
             running = target
             profiles.hydrate(engine, running)
@@ -335,6 +334,9 @@ def print_result(result):
         print(result["nginx"], end="")
         return
     print(result["project"])
+    if result.get("example_update_pending"):
+        print("Образ MyShop отличается от поставки CLI. Защита обновляется отдельно.")
+        print("Для замены MyShop выполните down и up. При остановке пропадут заказы и сессии.")
     if result["kind"] == "refresh":
         print(
             {

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from ..inputs import unique_json
 from ..stream.monitor import STALE, Snapshot
-from .bundle import canary
+from .bundle import canary, shop, tag
 from .compose import Deployment
 from .engine import Engine
 from .mode import Policy, initial
@@ -199,10 +199,13 @@ def report(engine: Engine, deployment: Deployment, *, active=True) -> dict:
     ]
     if active:
         remember(engine.site, deployment, results)
-    return dict(
+    data = dict(
         ok=all(r["ok"] for r in results),
         project=config.project,
         kind="doctor" if active else "status",
         listeners=results,
         deployment=deployment.cycle.deployment if deployment.cycle else None,
     )
+    if config.application.example:
+        data["example_update_pending"] = deployment.builds["app"] != tag(shop())
+    return data

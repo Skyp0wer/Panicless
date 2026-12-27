@@ -209,13 +209,20 @@ class Engine:
         ):
             raise SetupError("Сеть приложения не найдена. Подключите выделенную сеть Docker.")
 
-    def prepare(self, *, offline=False) -> Deployment:
+    def prepare(self, *, offline=False, keep_example=False) -> Deployment:
         self.check_network()
         builds = {}
         images = {}
-        for name, context in contexts(self.site.config).items():
-            builds[name], images[name] = self.build(name, context, offline=offline)
         previous = receipt(self.site)
+        for name, context in contexts(self.site.config).items():
+            # Live MyShop holds orders and sessions in memory. An online update may
+            # cache the next app for a cold start, but cannot select it here.
+            if keep_example and name == "app" and previous and previous.config.application.example:
+                if not offline:
+                    self.build(name, context, offline=False)
+                builds[name], images[name] = previous.builds[name], previous.images[name]
+            else:
+                builds[name], images[name] = self.build(name, context, offline=offline)
         consistent = (
             previous
             and previous.config.listeners.keys() == self.site.config.listeners.keys()

@@ -90,6 +90,10 @@ def switch(engine, current, target, *, rollback=False):
         raise SetupError(MESSAGE)
     if current.config != site.config or images(current, target) != target:
         raise SetupError("Сначала сверьте настройки и активный выпуск.")
+    if not current.same_example(target):
+        raise SetupError(
+            "Набор образов рассчитан на другую версию MyShop. Текущая установка сохранена."
+        )
     if current == target:
         return report(engine, current) | dict(kind="refresh", change="unchanged")
     # Keep both the last fallback and a snapshot of the current selection until
@@ -131,5 +135,5 @@ def run(engine, current, *, enabled, build=False, recover=False, rollback=False)
             raise SetupError("Для этой установки ещё нет предыдущей версии образов.")
         target = images(current, journal.previous)
     else:
-        target = engine.prepare(offline=not build)
+        target = engine.prepare(offline=not build, keep_example=True)
     return switch(engine, current, target, rollback=rollback)
