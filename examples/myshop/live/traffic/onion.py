@@ -1,9 +1,9 @@
 """Allow only aggregate, expected evidence from the ephemeral onion stream."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from panicless.models import Record
 from panicless.page import page
@@ -17,8 +17,16 @@ class Incomplete(Record):
     stage: Literal[
         "source", "delivery", "visit", "counts", "learning", "recognition", "guard", "orders"
     ]
-    cause: Literal["timeout", "transport", "mismatch", "outlier"]
+    cause: Literal["timeout", "transport", "mismatch", "outlier", "timing"]
     groups: int = Field(ge=0, le=9)
+
+    @model_validator(mode="after")
+    def check_phase(self) -> Self:
+        if self.cause == "timing" and (self.stage, self.groups) != ("recognition", 9):
+            raise ValueError("Unexpected recovery evidence")
+        if self.cause == "outlier" and (self.stage, self.groups) != ("learning", WARMUP):
+            raise ValueError("Unexpected warmup evidence")
+        return self
 
 
 class LearningResult(Record):

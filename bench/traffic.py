@@ -5,8 +5,10 @@ import sys
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from bench.groups import summarize
 from examples.myshop.live.defense.lab import checked, reference, running_image
 from examples.myshop.live.gateway import compose
+from examples.myshop.live.isolated import LIVE
 from examples.myshop.live.runner import ROOT, write_json
 from examples.myshop.live.traffic.runner import isolated, require, same_installation
 from panicless.inputs import unique_json
@@ -74,22 +76,30 @@ def healthy(result: Snapshot) -> bool:
     return not observation_problems(result)
 
 
-def main(*, directory=None):
+def main(*, directory=None, diagnose=False):
     name = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
     base = directory or (ROOT / "reports" / "measurements" / name)
     base.mkdir(mode=0o700, parents=True)
     print(f"Артефакты: {base}", flush=True)
     info = {"stage": "образы", "complete": False}
     try:
+        if diagnose:
+            info["diagnostic"] = True
+            require(LIVE.get() is not None)
         info.update(reference=reference(), observer=running_image(compose, "observer"))
         info["stage"] = "запуск стенда"
         with isolated() as command:
             require(observed(command).total == 0)
             same_installation(command, info)
             info["stage"] = "каталог"
-            proc = command("run", "--rm", "--no-deps", "-T", "measure", timeout=300)
+            extra = ("python", "-m", "bench.groups") if diagnose else ()
+            proc = command("run", "--rm", "--no-deps", "-T", "measure", *extra, timeout=300)
             require(proc.returncode in (0, 1))
             report = unique_json(proc.stdout)
+            require(isinstance(report, dict) and ("diagnostic" in report) == diagnose)
+            if diagnose:
+                rows = report.pop("diagnostic")
+                report["diagnostic"] = True
             write_json(base / "bench-shop.json", report)
             info["stage"] = "последний снимок"
             result = observed(command)
@@ -100,6 +110,19 @@ def main(*, directory=None):
         success = sum(row["success"] for row in [*report["warmup"], *report["runs"]])
         require(isinstance(report["complete"], bool) and isinstance(report["within_budget"], bool))
         problems = observation_problems(result)
+        if diagnose:
+            info["stage"] = "сверка групп"
+            trace = summarize(rows, result)
+            write_json(base / "groups.json", trace)
+            print(
+                f"Диагностика · групп {trace['seen']} из {trace['expected']} · отдельно от приёмки",
+                flush=True,
+            )
+            for row in trace["excluded"][:3]:
+                signals = ", ".join(row["metrics"]) or "без отдельной метрики"
+                print(f"Вне обучения · группа {row['index']} · {row['phase']} · {signals}")
+            if not trace["complete"]:
+                problems.append("не подтверждена история групп")
         if success != result.total:
             problems.append("ответы и наблюдения не совпали")
         if not report["complete"]:
@@ -135,4 +158,4 @@ def main(*, directory=None):
 if __name__ == "__main__":
     from examples.myshop.live.isolated import benchmark
 
-    sys.exit(benchmark(main, measure=True))
+    sys.exit(benchmark(main, measure=True, diagnostic=lambda: main(diagnose=True)))

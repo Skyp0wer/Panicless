@@ -284,3 +284,214 @@ def test_benchmark_preserves_partial_totals_and_reports_incomplete(
     assert data["excluded"] == int(scenario == "slow")
     saved = Snapshot.model_validate_json((path.parent / "snapshot.json").read_bytes())
     assert saved.total == observations
+
+
+def catalog_trace(*, slow=0, cold=False):
+    from bench.groups import Trace
+
+    m = Monitor(State(scope=SCOPE), 100)
+    trace = Trace()
+    for i in range(10200):
+        group = i // 20 + 1
+        frame = GOOD.replace(b"0.019", b"0.120") if group == slow else GOOD
+        m.receive(frame.replace(b"v1|", b"v2|") + f"|{i + 1}".encode(), 100 + i / 100)
+        if (i + 1) % 100 == 0 or cold and i == 19:
+            trace.observe(m.snapshot(100 + i / 100))
+    m.receive(PULSE.replace(b"pulse", b"pall").replace(b"v1|", b"v2|") + b"|10201", 202)
+    return trace.dump(), m.snapshot(202)
+
+
+@pytest.mark.parametrize(
+    "index,phase,metrics",
+    [(1, "outlier", []), (9, "watch", ["latency"]), (510, "watch", ["latency"])],
+)
+def test_diagnostic_keeps_only_index_phase_and_metric_names(index, phase, metrics):
+    from bench.groups import summarize
+
+    rows, final = catalog_trace(slow=index, cold=True)
+    assert len(rows) == 510 and final.state.excluded == 1
+    assert all(set(r) == {"index", "phase", "metrics"} for r in rows)
+    # A final snapshot may catch a group that was still in flight at the last poll.
+    report = summarize(rows[:-1], final)
+    assert report == dict(
+        complete=True,
+        seen=510,
+        expected=510,
+        excluded=[dict(index=index, phase=phase, metrics=metrics)],
+    )
+    assert not ({"at", "values", "session", "scope"} & set(json.dumps(report).split('"')))
+
+
+@pytest.fixture(scope="module")
+def clean_catalog():
+    return catalog_trace()
+
+
+def test_diagnostics_detect_holes_and_reject_wrong_snapshot(clean_catalog):
+    from bench.groups import summarize
+
+    rows, final = clean_catalog
+    assert summarize(rows, final)["complete"]
+    assert summarize(rows[1:], final) == dict(complete=False, seen=509, expected=510, excluded=[])
+    bad = rows[:-1] + [dict(rows[-1], phase="watch", metrics=["pace"])]
+    with pytest.raises(ValueError):
+        summarize(bad, final)
+    with pytest.raises(ValueError):
+        summarize(rows, final.model_copy(update={"state": State(scope=ONION_SCOPE)}))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(index=0),
+        dict(index=True),
+        dict(index=511),
+        dict(phase="unknown"),
+        dict(path="marker"),
+        dict(metrics=["latency"]),
+        dict(phase="watch", metrics=["other", "other"]),
+        dict(phase="watch", metrics=["marker"]),
+        dict(phase="watch", metrics=[]),
+    ],
+)
+def test_diagnostics_refuse_extra_content(clean_catalog, change):
+    from bench.groups import summarize
+
+    rows, final = clean_catalog
+    with pytest.raises(ValueError):
+        summarize([rows[0] | change, *rows[1:]], final)
+    with pytest.raises(ValueError):
+        summarize([rows[0], *rows[:-1]], final)
+
+
+@pytest.mark.parametrize("scenario", ["clean", "incomplete", "unexpected", "raw", "slow"])
+def test_diagnostic_cannot_overwrite_a_normal_measurement(
+    tmp_path, monkeypatch, scenario, clean_catalog, capsys
+):
+    from contextlib import nullcontext
+
+    from bench import traffic
+
+    trace, final = catalog_trace(slow=9) if scenario == "slow" else clean_catalog
+    initial = Monitor(State(scope=SCOPE), 100).snapshot(100)
+    events = iter([initial, final])
+
+    def command(*args, timeout):
+        assert args == ("run", "--rm", "--no-deps", "-T", "measure", "python", "-m", "bench.groups")
+        assert timeout == 300
+        payload = dict(
+            complete=True,
+            within_budget=True,
+            median_p95_ms={"B": 4.1, "C": 4.2},
+            warmup=[dict(success=100)] * 2,
+            runs=[dict(success=1000)] * 10,
+        )
+        if scenario != "unexpected":
+            payload["diagnostic"] = trace[1:] if scenario == "incomplete" else trace
+        if scenario == "raw":
+            payload["diagnostic"] = [{"private": "forbidden marker"}]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+
+    monkeypatch.setattr(traffic, "reference", lambda: {})
+    monkeypatch.setattr(traffic, "running_image", lambda *_: "image")
+    monkeypatch.setattr(traffic, "isolated", lambda: nullcontext(command))
+    monkeypatch.setattr(traffic, "observed", lambda cmd: next(events))
+    monkeypatch.setattr(traffic, "same_installation", lambda *_: None)
+    monkeypatch.setattr(traffic, "LIVE", SimpleNamespace(get=lambda: object()))
+    root = tmp_path / "diagnostics"
+    expected = 2 if scenario in ("unexpected", "raw") else int(scenario != "clean")
+    assert traffic.main(directory=root, diagnose=True) == expected
+    out = capsys.readouterr()
+    assert "forbidden marker" not in out.err + out.out + "".join(
+        p.read_text() for p in root.iterdir()
+    )
+    info = json.loads((root / "traffic.json").read_bytes())
+    assert info["diagnostic"] and info["complete"] is (expected == 0)
+    if expected != 2:
+        assert json.loads((root / "bench-shop.json").read_bytes())["diagnostic"] is True
+        stats = json.loads((root / "groups.json").read_bytes())
+        assert stats["complete"] is (scenario != "incomplete")
+        if scenario == "slow":
+            assert "группа 9" in out.out and "latency" in out.out
+            assert stats["excluded"][0]["index"] == 9 and "групп вне обучения 1" in out.err
+
+
+def test_diagnostic_requires_disposable_lab(monkeypatch, tmp_path):
+    from bench import traffic
+
+    monkeypatch.setattr(traffic, "reference", lambda: pytest.fail("Unexpected Docker access"))
+    assert traffic.main(directory=tmp_path / "refused", diagnose=True) == 2
+
+
+@pytest.mark.parametrize("reason", ["ok", "large", "status", "cache", "json", "scope"])
+def test_group_poll_is_private_bounded_and_validated(clean_catalog, monkeypatch, reason):
+    from bench import groups
+
+    final = clean_catalog[1]
+    raw = final.model_dump()
+    if reason == "scope":
+        raw["state"]["scope"] = ONION_SCOPE
+    body = json.dumps(raw).encode()
+    calls = []
+
+    class Response:
+        status = 503 if reason == "status" else 200
+
+        def read(self, limit):
+            assert limit == groups.LIMIT + 1
+            if reason == "large":
+                return body.ljust(limit)
+            if reason == "json":
+                return b'{"missing":1,"missing":2}'
+            return body
+
+        def getheader(self, name):
+            assert name == "Cache-Control"
+            return "public" if reason == "cache" else "no-store"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            calls.append("closed")
+
+    def connect(host, port, timeout):
+        assert (host, port, timeout) == ("127.0.0.1", 8090, 2)
+        return SimpleNamespace(
+            request=lambda verb, url: calls.append((verb, url)),
+            getresponse=Response,
+            close=lambda: calls.append("done"),
+        )
+
+    monkeypatch.setattr(groups, "HTTPConnection", connect)
+    trace = groups.Trace()
+    if reason == "ok":
+        trace.poll()
+        assert [x["index"] for x in trace.dump()] == list(range(495, 511))
+    else:
+        with pytest.raises(ValueError):
+            trace.poll()
+        assert not trace.dump()
+    assert calls == [("GET", "/snapshot.json"), "closed", "done"]
+
+
+@pytest.mark.parametrize("diagnose", [False, True])
+def test_main_measurement_avoids_diagnostic_requests(monkeypatch, diagnose):
+    from bench import pairs
+
+    class Connection:
+        def close(self):
+            pass
+
+    client = Connection()
+    clock = iter(i / 1000 for i in range(5000))
+    log = []
+    polls = []
+    monkeypatch.setattr(pairs, "HTTPConnection", lambda *a, **kw: client)
+    monkeypatch.setattr(pairs, "fetch", lambda c: log.append(c))
+    monkeypatch.setattr(pairs, "perf_counter", lambda: next(clock))
+    monkeypatch.setattr(pairs, "sleep", lambda delay: None)
+    trace = SimpleNamespace(poll=lambda: polls.append(len(log))) if diagnose else None
+    data = pairs.sample(None, "B", 1, count=1000, trace=trace)
+    assert log == [client] * 1000 and data["success"] == 1000
+    assert polls == (list(range(100, 1001, 100)) if diagnose else [])

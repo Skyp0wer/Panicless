@@ -162,6 +162,8 @@ def observed():
         "guard",
         "summary",
         "incorrect_median",
+        "diagnostic",
+        "diagnostic-summary",
         "warmup",
         "background",
         "stopped",
@@ -198,6 +200,10 @@ def test_measured_budget_rechecked_from_runs(bad, observed):
         snapshot["orders_guard"] = False
     if bad == "summary":
         summary["received"] = 10201
+    if bad == "diagnostic":
+        reads["diagnostic"] = True
+    if bad == "diagnostic-summary":
+        traffic["diagnostic"] = True
     if bad == "incorrect_median":
         traffic["median_p95_ms"]["B"] = 2
     if bad == "warmup":

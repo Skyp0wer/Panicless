@@ -39,6 +39,12 @@ def prepare():
     require(not sample(0)["active"])
 
 
+def recovery_cause(history):
+    """Report only a category, never private timing samples or event sequences."""
+    changes = {c["metric"] for row in history[-2:] for c in row["changes"]}
+    return "timing" if changes and changes <= {"latency", "pace"} else "mismatch"
+
+
 def exercise():
     phases = []
     sampled = 0
@@ -73,6 +79,12 @@ def exercise():
             stage = "recognition"
             if index in (6, 7):
                 require({"catalog", "session"} <= {c["metric"] for c in row["changes"]})
+            if index == 9 and state["open_alert"]:
+                return {
+                    "stage": stage,
+                    "cause": recovery_cause(state["history"]),
+                    "groups": sampled,
+                }
             require(state["open_alert"] == (index in (7, 8)))
             phases.append(row["phase"])
         stage = "guard"

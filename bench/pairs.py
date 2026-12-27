@@ -12,7 +12,10 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter, sleep
 
-from reports import environment, measure
+if __package__:
+    from .reports import environment, measure
+else:
+    from reports import environment, measure
 
 INTERVAL = 0.010
 COUNT = 1000
@@ -31,7 +34,7 @@ def fetch(client):
             raise ValueError("Unexpected product response")
 
 
-def sample(worker, variant, pair, count=COUNT):
+def sample(worker, variant, pair, count=COUNT, *, trace=None):
     latencies = []
     late = errors = overlap = 0
     future = None
@@ -57,6 +60,9 @@ def sample(worker, variant, pair, count=COUNT):
                     raise RuntimeError("Repeated local catalogue errors") from None
             else:
                 latencies.append((perf_counter() - sent) * 1000)
+            if trace is not None and (i + 1) % 100 == 0:
+                # The separate diagnostic run includes this overhead. M11 never polls.
+                trace.poll()
     elapsed = perf_counter() - start
     latencies.sort()
     size = len(latencies)
@@ -75,7 +81,7 @@ def sample(worker, variant, pair, count=COUNT):
     return result
 
 
-def main():
+def main(*, trace=None):
     # Never train the owner's running observer on the benchmark.
     active = {
         name
@@ -88,9 +94,9 @@ def main():
     order = ["BC", "CB", "BC", "CB", "BC"]
     random.Random(26).shuffle(order)
     with ProcessPoolExecutor(max_workers=1) as worker:
-        warmup = [sample(worker, variant, 0, count=100) for variant in "BC"]
+        warmup = [sample(worker, variant, 0, count=100, trace=trace) for variant in "BC"]
         runs = [
-            sample(worker, variant, pair)
+            sample(worker, variant, pair, trace=trace)
             for pair, sequence in enumerate(order, 1)
             for variant in sequence
         ]
@@ -112,6 +118,8 @@ def main():
         "complete": complete,
         "within_budget": c - b <= budget,
     }
+    if trace is not None:
+        result["diagnostic"] = trace.dump()
     print(json.dumps(result, indent=2))
     return 0 if complete and c - b <= budget else 1
 

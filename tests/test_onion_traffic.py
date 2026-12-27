@@ -294,3 +294,83 @@ def test_onion_prepare_checks_the_listener_and_rejects_training_data(monkeypatch
     prepare.__globals__["request"] = nonempty
     with pytest.raises(ValueError):
         prepare()
+
+
+@pytest.mark.parametrize("group", [8, 9])
+@pytest.mark.parametrize("metric", ["latency", "pace"])
+def test_timing_during_onion_recovery_is_incomplete_and_anonymous(monkeypatch, group, metric):
+    import runpy
+    import sys
+
+    from examples.myshop.live import check_shop
+
+    state = State(scope=ONION_SCOPE)
+
+    def visit(catalog, *, first, ingress):
+        assert first == (state.groups == 0) and ingress == "onion"
+        actions = ["home"] * 2 + ["catalog"] * catalog + ["session"] * (13 - catalog)
+        actions += ["login", "checkout", "orders", "export", "logout"]
+        changed = state.groups + 1 == group
+        ms = 140 if metric == "latency" and changed else 9
+        duration = 0.71 if metric == "pace" and changed else 3.8
+        events = [Event(action=a, status=200, upstream=True, elapsed_ms=ms) for a in actions]
+        state.score(measure(events, duration), 100 + state.groups, continuous=True)
+
+    monkeypatch.setattr(check_shop, "ONION", True)
+    monkeypatch.setitem(sys.modules, "check_shop", check_shop)
+    monkeypatch.setitem(
+        sys.modules,
+        "journey",
+        SimpleNamespace(
+            visit=visit,
+            read=lambda: dict(
+                state=state.model_dump(), delivery="live", storage_ok=True, partial=0
+            ),
+        ),
+    )
+    exercise = runpy.run_path(str(private_lab.HERE / "onion/stream_check.py"))["exercise"]
+    exercise.__globals__["Path"] = lambda _: SimpleNamespace(read_text=lambda: "512")
+    exercise.__globals__["prepare"] = lambda: None
+    result = exercise()
+    assert state.groups == 9 and state.open_alert and state.active == state.initial
+    assert state.history[group - 1].changes[0].metric == metric
+    assert result == {"stage": "recognition", "cause": "timing", "groups": 9}
+    assert Incomplete.model_validate(result).model_dump() == result
+
+
+@pytest.mark.parametrize(
+    "stage,groups,cause",
+    [
+        ("learning", 9, "timing"),
+        ("recognition", 8, "timing"),
+        ("recognition", 5, "outlier"),
+        ("learning", 4, "outlier"),
+        ("recognition", 9, "outside"),
+    ],
+)
+def test_onion_failure_cause_must_match_stage(stage, groups, cause):
+    with pytest.raises(ValueError):
+        Incomplete.model_validate(dict(stage=stage, cause=cause, groups=groups))
+
+
+@pytest.mark.parametrize(
+    "signals, expected",
+    [
+        ([[], ["latency"]], "timing"),
+        ([["pace"], ["latency"]], "timing"),
+        ([["latency"], ["session"]], "mismatch"),
+        ([[], []], "mismatch"),
+    ],
+)
+def test_unexpected_changes_cannot_be_explained_away(monkeypatch, signals, expected):
+    import runpy
+    import sys
+
+    from examples.myshop.live import check_shop
+
+    monkeypatch.setitem(sys.modules, "check_shop", check_shop)
+    monkeypatch.setitem(sys.modules, "journey", SimpleNamespace(read=None, visit=None))
+    reason = runpy.run_path(str(private_lab.HERE / "onion/stream_check.py"))["recovery_cause"]
+    history = [dict(changes=[{"metric": "catalog"}])]
+    history.extend(dict(changes=[dict(metric=k) for k in pair]) for pair in signals)
+    assert reason(history) == expected

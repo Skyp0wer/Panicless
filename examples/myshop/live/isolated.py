@@ -330,11 +330,20 @@ def execute(task, *, tor=False, measure=False):
         return 2
 
 
-def benchmark(task, *, measure=False):
+def benchmark(task, *, measure=False, diagnostic=None):
     parser = argparse.ArgumentParser(description="Измерение на MyShop", allow_abbrev=False)
     parser.add_argument(
         "--isolated", action="store_true", help="Временный магазин на свободных портах"
     )
-    if parser.parse_args().isolated:
+    if diagnostic is not None:
+        parser.add_argument(
+            "--diagnose", action="store_true", help="Сверить историю обучения на отдельном стенде"
+        )
+    args = parser.parse_args()
+    if diagnostic is not None and args.diagnose:
+        if not args.isolated:
+            parser.error("Для --diagnose нужен --isolated")
+        task = diagnostic
+    if args.isolated:
         return execute(task, measure=measure)
     return task()

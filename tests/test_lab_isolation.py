@@ -320,3 +320,74 @@ def test_benchmark_never_uses_permanent_shop_on_failure(monkeypatch, name, measu
     assert actual == (1 if stage == "ok" else 2)
     assert calls == (["start", "stop"] if stage == "start" else ["start", "run", "stop"])
     assert isolated.LIVE.get() is None
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_record_live_failures_even_when_a_later_measurement_stops(
+    tmp_path, monkeypatch, capsys, interrupted
+):
+    from contextlib import nullcontext
+
+    from examples import acceptance
+
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "test"\n')
+    monkeypatch.setattr(acceptance, "ROOT", tmp_path)
+    monkeypatch.setattr("sys.argv", ["acceptance", "--isolated", "--tor", "--measure"])
+
+    def offline(base):
+        (base / "tests.json").write_text("{}")
+        return {"passed": 1, "portability": 0}
+
+    def stop(base, lab):
+        assert "traffic-onion" in capsys.readouterr().err
+        if interrupted:
+            raise ValueError("private marker")
+        return {}
+
+    monkeypatch.setattr(acceptance, "tests", offline)
+    monkeypatch.setattr(acceptance, "examples", lambda base: [])
+    monkeypatch.setattr(isolated, "disposable", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(acceptance, "host_check", lambda: {})
+    monkeypatch.setattr(acceptance.rehearsal, "run", lambda: {})
+    monkeypatch.setattr(
+        acceptance, "run", lambda name, path: {"check": 1, "traffic-onion": 2}.get(name, 0)
+    )
+    monkeypatch.setattr(acceptance, "measurements", stop)
+    monkeypatch.setattr(
+        acceptance.showcase, "build", lambda *_a, **_kw: pytest.fail("Incomplete lab")
+    )
+    assert acceptance.main() == 2
+    (report,) = tmp_path.glob("reports/acceptance/*/acceptance.json")
+    data = json.loads(report.read_bytes())
+    assert data["exit"] == 2 and len(data["live"]) == 8
+    assert data["live"]["check"] == 1 and data["live"]["traffic-onion"] == 2
+    assert data["stage"] == (
+        "замеры с ограничениями ресурсов" if interrupted else "не прошли check, traffic-onion"
+    )
+    output = capsys.readouterr()
+    assert "private marker" not in output.out + output.err + report.read_text()
+    assert "не прошли check, traffic-onion" in (output.err if interrupted else output.out)
+
+
+@pytest.mark.parametrize("args", [[], ["--diagnose"], ["--diagnose", "--isolated"]])
+def test_diagnosis_is_explicit_and_never_uses_permanent_bindings(monkeypatch, args):
+    calls = []
+    monkeypatch.setattr("sys.argv", ["traffic", *args])
+
+    def execute(task, *, measure):
+        assert measure
+        calls.append("isolated")
+        return task()
+
+    monkeypatch.setattr(isolated, "execute", execute)
+
+    def run():
+        return isolated.benchmark(lambda: 1, measure=True, diagnostic=lambda: 0)
+
+    if args == ["--diagnose"]:
+        with pytest.raises(SystemExit) as exc:
+            run()
+        assert exc.value.code == 2 and not calls
+    else:
+        assert run() == (0 if args else 1)
+        assert calls == (["isolated"] if args else [])

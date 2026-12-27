@@ -210,6 +210,7 @@ def performance(reader):
         )
     )
     readings = reader.json("performance/catalog/bench-shop.json")
+    require("diagnostic" not in readings)
     limits(readings["environment"])
     samples = readings["runs"]
     warmup = readings["warmup"]
@@ -246,6 +247,7 @@ def performance(reader):
         and c - b <= readings["budget_ms"]
     )
     result = reader.json("performance/catalog/traffic.json")
+    require("diagnostic" not in result)
     snapshot = Snapshot.model_validate(reader.json("performance/catalog/snapshot.json"))
     require(snapshot.state.scope == SCOPE and healthy(snapshot))
     require(

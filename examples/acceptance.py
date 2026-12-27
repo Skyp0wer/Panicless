@@ -218,6 +218,10 @@ def main() -> int:
         info["stage"] = name
         print(f"Приёмка · {name}", flush=True)
 
+    def outcome():
+        failures = [mode for mode, code in info["live"].items() if code]
+        return "не прошли " + ", ".join(failures) if failures else "завершено"
+
     # Report only fixed step names. Never copy a Docker log or test output into evidence.
     try:
         base.mkdir(mode=0o700, parents=True)
@@ -247,7 +251,12 @@ def main() -> int:
                 )
                 for mode in modes:
                     stage(mode)
-                    info["live"][mode] = run(mode, base / mode)
+                    code = run(mode, base / mode)
+                    info["live"][mode] = code
+                    if code:
+                        print(
+                            f"Проверка {mode} не пройдена · код {code}", file=sys.stderr, flush=True
+                        )
                 if options.measure:
                     stage("замеры с ограничениями ресурсов")
                     info["performance"] = measurements(base, lab)
@@ -261,8 +270,7 @@ def main() -> int:
         if info["source_sha256"] != source_identity.identity():
             raise ValueError("Source changed during acceptance")
         info["exit"] = status
-        failures = [mode for mode, code in info["live"].items() if code]
-        stage("завершено" if not failures else "не прошли " + ", ".join(failures))
+        stage(outcome())
     except (
         OSError,
         ValueError,
@@ -272,6 +280,8 @@ def main() -> int:
         subprocess.SubprocessError,
     ):
         print(f"Приёмка остановлена на этапе «{info['stage']}».", file=sys.stderr)
+        if any(info["live"].values()):
+            print(f"До остановки {outcome()}.", file=sys.stderr)
     if base.is_dir():
         write_json(base / "acceptance.json", info)
     return info["exit"]
