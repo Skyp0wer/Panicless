@@ -44,7 +44,7 @@ def outcomes(previous, version):
             incomplete_stop_rejected=True,
             stopped_recovery=True,
             explicit_restart=True,
-            different_observer=previous != "0.1.1rc2",
+            different_observer=True,
             different_gateway=True,
             application_kept_until_stop=True,
             legacy_guard_verified=True,

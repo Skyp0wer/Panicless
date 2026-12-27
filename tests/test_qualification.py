@@ -390,7 +390,7 @@ def test_m10_requires_installed_update_and_interrupted_restore(tmp_path):
         gate.controlled(ev, "M10")
 
 
-@pytest.fixture(params=["0.1.1rc1", "0.1.1rc2"])
+@pytest.fixture(params=sorted(packages.BASELINES))
 def maintained(tmp_path, monkeypatch, request):
     package = dict(
         version=packages.VERSION,
@@ -486,8 +486,8 @@ def test_m10_reconciles_every_step(maintained, change):
     elif change == "profile":
         data["state"]["onion"] = "protect"
     elif change == "switch":
-        assert data["refresh"]["different_observer"] == (data["refresh"]["baseline"] != "0.1.1rc2")
-        data["refresh"]["different_observer"] = not data["refresh"]["different_observer"]
+        assert data["refresh"]["different_observer"] is True
+        data["refresh"]["different_observer"] = False
     elif change == "gateway":
         data["refresh"]["different_gateway"] = False
     elif change == "warm":

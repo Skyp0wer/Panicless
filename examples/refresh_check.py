@@ -102,7 +102,7 @@ def check(root, previous):
         applied = round(time.monotonic() - start, 2)
         current = receipt(site)
         observer_changed = before.images["observer"] != current.images["observer"]
-        require(observer_changed == (baseline != "0.1.1rc2"), "Unexpected observer transition")
+        require(observer_changed, "No observer upgrade")
         require(before.images["gateway"] != current.images["gateway"], "No gateway upgrade")
         require(before.same_example(current), "Live shop replaced")
         require(trained(after) == reference and after["events"], "Lost profile on upgrade")

@@ -16,11 +16,12 @@ from starlette.routing import Route
 
 from panicless.inputs import unique_json
 from panicless.stream.checkpoint import owner, restore, save
+from panicless.stream.datagrams import DatagramReader
 from panicless.stream.model import Decision, scope_for
 from panicless.stream.monitor import Monitor
 from panicless.stream.report import dashboard
 
-# Keep rate and gap measurements independent of adjustments to the wall clock.
+# Gaps, recent activity and guard freshness use the reader's monotonic clock.
 EPOCH = time.time() - time.monotonic()
 
 
@@ -75,16 +76,12 @@ async def lifespan(app):
         if SOCKET.is_socket():
             SOCKET.unlink()
         receiver.setblocking(False)
+        datagrams = DatagramReader(receiver)
         receiver.bind(str(SOCKET))
         SOCKET.chmod(0o660)
 
         def collect():
-            for _ in range(64):
-                try:
-                    frame = receiver.recv(256)
-                except BlockingIOError:
-                    break
-                monitor.receive(frame, now())
+            datagrams.collect(monitor, now)
 
         # Only the owner volume contains this socket. It is not mounted into
         # NGINX, and there is no HTTP or datagram command interface.

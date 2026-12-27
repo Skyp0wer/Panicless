@@ -115,6 +115,9 @@ class Monitor:
         self.minute: dict[int, Counter[str]] = {}
         self.batch: list[Event] = []
         self.first = 0.0
+        # Volatile arrival times never enter a checkpoint, survey or live snapshot.
+        self._start_ns: int | None = None
+        self._latest_ns: int | None = None
         self.continuous = False
         self.degraded = False
         self.stale = False
@@ -141,6 +144,7 @@ class Monitor:
             if isinstance(event, Cooldown):
                 self.state.add_pause(event.action)
         self.batch.clear()
+        self._start_ns = self._latest_ns = None
 
     def _break(self, *, gap: bool):
         self.state.discarded += len(self.batch)
@@ -167,7 +171,7 @@ class Monitor:
         ):
             self._break(gap=False)
 
-    def receive(self, frame: bytes, now: float):
+    def receive(self, frame: bytes, now: float, *, arrived_ns: int | None = None):
         try:
             prefix, separator, extra = frame.partition(b";")
             event, sequence = unpack(prefix)
@@ -202,7 +206,7 @@ class Monitor:
                     self.state.survey = Survey()
                 self.state.survey.add(sample, int(now))
                 self.dirty = True
-        self.observe(event, now)
+        self.observe(event, now, arrived_ns=arrived_ns)
 
     def reject(self):
         # A foreign envelope is discarded. Delivery on the current tagged stream
@@ -217,10 +221,15 @@ class Monitor:
         self.degraded = True
         self._break(gap=True)
 
-    def observe(self, event: Event, now: float):
+    def observe(self, event: Event, now: float, *, arrived_ns: int | None = None):
         self.tick(now)
         self.signal = now
         self.stale = False
+        if self.batch:
+            if arrived_ns is None or self._latest_ns is None or arrived_ns < self._latest_ns:
+                # A missing or reversed timestamp invalidates the whole interval.
+                self._start_ns = None
+            self._latest_ns = arrived_ns
         if event.action == "pulse":
             failed = not event.upstream or event.status != 200
             if failed and not self.degraded:
@@ -249,11 +258,14 @@ class Monitor:
             return
         if not self.batch:
             self.first = now
+            self._start_ns = arrived_ns
+            self._latest_ns = arrived_ns
         self.batch.append(event)
         if len(self.batch) == SIZE:
-            self.state.score(
-                measure(self.batch, now - self.first), int(now), continuous=self.continuous
-            )
+            duration = now - self.first
+            if self._start_ns is not None and arrived_ns is not None:
+                duration = (arrived_ns - self._start_ns) / 1_000_000_000
+            self.state.score(measure(self.batch, duration), int(now), continuous=self.continuous)
             self.continuous = True
             self._finish_batch()
             self.dirty = True
