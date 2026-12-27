@@ -1,6 +1,7 @@
 """Read bounded, regular input files from an owner-controlled directory."""
 
 import json
+import math
 import os
 import stat
 from collections.abc import Iterator
@@ -30,10 +31,19 @@ def _unique(items):
     return result
 
 
+def _finite(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Ожидается конечное число JSON")
+    return value
+
+
 def unique_json(raw: bytes | str):
-    """Reject duplicate keys at any depth before accepting any release evidence."""
+    """Reject duplicate keys and non-finite numbers at any depth."""
     try:
-        return json.loads(raw, object_pairs_hook=_unique)
+        return json.loads(
+            raw, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite
+        )
     except RecursionError as exc:
         raise ValueError("Слишком глубокая вложенность JSON") from exc
 

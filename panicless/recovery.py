@@ -11,9 +11,11 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
+from .core import Policy, expected_cases, summarize
+from .history import stored_batch
 from .inputs import CONFIG_LIMIT, _regular, present, read_input, unique_json
-from .models import Record
-from .stream.checkpoint import LIMIT, owner, restore
+from .models import Package, Project, Record, Release
+from .stream.checkpoint import LIMIT, decode, owner
 from .stream.monitor import Snapshot
 from .workspace import check_schema, database, filename, has_table
 
@@ -46,17 +48,78 @@ def _digest(path: Path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def _policy(raw) -> Policy:
+    pair = unique_json(raw) if isinstance(raw, str) else None
+    if not isinstance(pair, list) or len(pair) != 2:
+        raise ValueError("Missing stored policy")
+    project, rules = Project.model_validate(pair[0]), Package.model_validate(pair[1])
+    return Policy(project, rules, expected_cases(project, rules))
+
+
+def _verify_reports(db: sqlite3.Connection):
+    """Match every revision to its release and the latest one to the retained facts."""
+    db.row_factory = sqlite3.Row
+    # Foreign keys can be NULL even when SQLite reports no referential errors.
+    for table in ("events", "junit", "reports"):
+        if db.execute(f"SELECT 1 FROM {table} WHERE release_id IS NULL LIMIT 1").fetchone():
+            raise ValueError("Missing release reference")
+    rows = db.execute(
+        """SELECT r.id, r.scope, s.policy, s.project, s.environment,
+                  r.deployment, r.build, r.sequence
+           FROM releases r LEFT JOIN scopes s ON s.id=r.scope ORDER BY r.scope, r.id"""
+    )
+    policy = scope = None
+    for row in rows:
+        if policy is None or row["scope"] != scope:
+            policy, scope = _policy(row["policy"]), row["scope"]
+        project = policy.project
+        if row["project"] != project.project or row["environment"] != project.environment:
+            raise ValueError("Policy does not belong to this scope")
+        identity = {
+            k: row[k] for k in ("project", "environment", "deployment", "build", "sequence")
+        }
+        release = Release(**identity, profiles=project.profiles, state="completed")
+        reports = db.execute(
+            "SELECT revision, body FROM reports WHERE release_id=? ORDER BY revision",
+            (row["id"],),
+        )
+        latest = None
+        for revision, (number, raw) in enumerate(reports, 1):
+            if type(number) is not int or number != revision or not isinstance(raw, str):
+                raise ValueError("Missing or invalid report revision")
+            latest = unique_json(raw)
+            if not isinstance(latest, dict) or any(
+                type(latest.get(k)) is not type(v) or latest[k] != v
+                for k, v in (identity | {"revision": revision}).items()
+            ):
+                raise ValueError("Report does not belong to this release")
+        if latest is None:
+            raise ValueError("Missing release report")
+        # A late observation may have completed a formerly incomplete report. Only the
+        # last revision is expected to describe the entire retained event set.
+        batch = stored_batch(db, scope, row["id"], release, policy)
+        checks = batch.checks(policy)
+        totals = summarize(policy, release, checks, None)
+        if latest.get("checks") != checks or any(
+            type(latest.get(k)) is not type(v) or latest[k] != v
+            for k, v in totals.items()
+            if k not in ("previous_build", "changes")
+        ):
+            raise ValueError("Stored observations disagree with their report")
+
+
 def _verify(path: Path):
     with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA trusted_schema = OFF")
         check_schema(db)
-        required = ("reports", "scopes", "episodes")
+        required = ("scopes", "releases", "events", "junit", "reports", "episodes")
         if (
-            db.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+            db.execute("PRAGMA integrity_check(1)").fetchall() != [("ok",)]
             or db.execute("PRAGMA foreign_key_check").fetchone()
             or any(not has_table(db, name) for name in required)
         ):
             raise ValueError("Invalid database")
+        _verify_reports(db)
 
 
 def _forget_destinations(copy: Path):
@@ -67,6 +130,8 @@ def _forget_destinations(copy: Path):
             db.execute("PRAGMA secure_delete = ON")
             db.execute("DROP TABLE channels")
             db.execute("VACUUM")
+            return True
+    return False
 
 
 def _copy_db(src: Path, dst: Path):
@@ -87,7 +152,7 @@ def _profile(src: Path, dst: Path, scope: str):
     dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = read_input(src, LIMIT)
     if src.name == "profile.json":
-        restore(src, scope)
+        decode(raw, scope)
     else:
         latest = unique_json(raw)
         if (
@@ -162,8 +227,8 @@ def recover(source: Path, state: Path) -> int:
                 raise ValueError("Corrupt backup")
             if relative == "panicless.sqlite3":
                 _verify(dst)
-                _forget_destinations(dst)
-                _verify(dst)
+                if _forget_destinations(dst):
+                    _verify(dst)
         if present(state):
             raise FileExistsError("Restore destination changed")
         stage.rename(state)

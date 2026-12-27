@@ -1,5 +1,6 @@
 """Prove the local path. Never follow redirects, forward credentials, or call other hosts."""
 
+import re
 import time
 from contextlib import suppress
 from http.client import HTTPConnection, HTTPException
@@ -18,23 +19,28 @@ PROXY = "modsecurity-crs/4.32.0"
 MAX = 1024 * 1024
 
 
+def read_response(response, limit: int) -> tuple[dict, bytes]:
+    values = {}
+    for name, value in response.getheaders():
+        name = name.lower()
+        if name in values and (
+            name.startswith("x-panicless-") or name in ("x-content-type-options", "content-type")
+        ):
+            raise ValueError("Duplicate proof")
+        values[name] = value
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Excessive response")
+    return values, data
+
+
 def fetch(port: int, path: str, *, nonce: str | None = None) -> tuple[int, dict, bytes]:
     headers = {"X-Panicless-Operation": nonce} if nonce else {}
     client = HTTPConnection("127.0.0.1", port, timeout=3)
     try:
         client.request("GET", path, headers=headers)
         response = client.getresponse()
-        values = {}
-        for name, value in response.getheaders():
-            name = name.lower()
-            if name in values and (
-                name.startswith("x-panicless-") or name == "x-content-type-options"
-            ):
-                raise ValueError("Duplicate proof")
-            values[name] = value
-        data = response.read(MAX + 1)
-        if len(data) > MAX:
-            raise ValueError("Excessive response")
+        values, data = read_response(response, MAX)
         return response.status, values, data
     finally:
         client.close()
@@ -44,10 +50,10 @@ def snapshot(port: int) -> tuple[int, Snapshot]:
     code, h, body = fetch(port, "/snapshot.json")
     if code != 200 or h.get("content-type") != "application/json":
         raise ValueError("Missing signal")
-    pulses = int(h.get("x-panicless-pulses", "-1"))
-    if pulses < 0:
-        raise ValueError("Missing pulse count")
-    return pulses, Snapshot.model_validate(unique_json(body))
+    raw = h.get("x-panicless-pulses", "")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,18}", raw) or int(raw) > 2**63 - 1:
+        raise ValueError("Invalid pulse count")
+    return int(raw), Snapshot.model_validate(unique_json(body))
 
 
 def live(
@@ -112,9 +118,11 @@ def examine(
                 and h.get("x-panicless-proxy") == PROXY
                 and h.get("x-panicless-upstream") == "1"
                 and h.get("x-content-type-options") == "nosniff"
+                and (
+                    not config.application.example
+                    or unique_json(health) == {"ingress": ingress, "build": "C"}
+                )
             )
-            if config.application.example:
-                item["application"] &= unique_json(health) == {"ingress": ingress, "build": "C"}
             nonce = uuid4().hex
             code, h, _ = fetch(port, canary(config), nonce=nonce)
             item["control"] = (

@@ -5,6 +5,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -12,12 +13,40 @@ if __name__ == "__main__":
 from installer_check import command, request, require
 from integrations.harness import fixture, raw
 
+from panicless.stack import demo_checks, rollout, watch
 from panicless.stack.engine import Engine, receipt
 from panicless.stack.settings import Site
 
 
 def reference(n, build):
     return ["deploy", "--sequence", str(n), "--deployment", "release-" + str(n), "--build", build]
+
+
+def lost_confirmation(site):
+    """Simulate losing the final response after a real logout on this installation."""
+    original = demo_checks.request
+    observed = []
+
+    def interrupted(port, path, **kwargs):
+        response = original(port, path, **kwargs)
+        if path == "/api/logout":
+            observed.append(response[0])
+            raise ValueError("Simulated lost confirmation")
+        return response
+
+    with site.lock(), patch.object(demo_checks, "request", interrupted):
+        before = receipt(site)
+        failed = watch.tick(site)
+        require(
+            observed == [200]
+            and failed["active"]["service"] == ["pending", "unavailable"]
+            and not failed["processed"]
+            and failed["pending"] == 1
+            and receipt(site) == before
+            and rollout.latest(site) is None
+            and not watch.rejected(site),
+            "An unconfirmed check must roll back and retain the original job",
+        )
 
 
 def shop():
@@ -29,6 +58,7 @@ def shop():
         try:
             command(d, "up")
             command(d, *reference(1, "C1"), "--queue")
+            lost_confirmation(site)
             first = command(d, "watch", "--once")
             require(
                 first["processed"] == 1 and first["deployment"] == "release-1", "Queue was ignored"
@@ -84,6 +114,7 @@ def shop():
                 deployments=3,
                 checks=6,
                 replayed=True,
+                retried_after_simulated_loss=True,
                 rollback_to=third["rollback_to"],
                 late_ignored=True,
                 isolated_profiles=True,

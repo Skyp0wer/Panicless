@@ -14,8 +14,7 @@ from .. import recovery
 from ..inputs import CONFIG_LIMIT, present, read_input, unique_json
 from ..models import Record
 from ..output import publish
-from ..stream.checkpoint import LIMIT
-from ..stream.model import State
+from ..stream.checkpoint import LIMIT, decode
 from ..stream.signals import Timestamp
 from ..workspace import database, filename
 from . import jobs, profiles, revision, rollout, watch
@@ -129,11 +128,7 @@ def validate_jobs(site):
 
 def verify_binding(site, active):
     revision.require_idle(site)
-    if (
-        active is None
-        or active.config != site.config
-        or present(site.data / "restore-pending.json")
-    ):
+    if active is None or active.config != site.config or profiles.awaiting_hydration(site):
         raise SetupError("Для резервирования нужна согласованная установка. Проверьте up.")
     head = rollout.latest(site)
     if present(filename(rollout.storage(site))):
@@ -151,7 +146,7 @@ def capture(site: Site, destination: Path):
     validate_jobs(site)
     recovery._target(site.data, destination)
     engine = Engine(site)
-    engine.connect()
+    engine.connect(allow_legacy=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         stage = private_dir(Path(tmp) / "snapshot")
         if head:
@@ -220,12 +215,9 @@ def restore(source: Path, destination: Path, digest: str):
     data = {}
     for k in c.listeners:
         raw = read_input(source / "profiles" / (k + ".json"), LIMIT)
-        state = State.model_validate(unique_json(raw))
-        if (
-            state.scope != active.scope(k)
-            or sha256(raw).hexdigest() != index.files[f"profiles/{k}.json"]
-        ):
-            raise ValueError("Wrong profile scope")
+        if sha256(raw).hexdigest() != index.files[f"profiles/{k}.json"]:
+            raise ValueError("Profile changed")
+        decode(raw, active.scope(k))
         data[k] = raw
     final = destination.parent.resolve(strict=True) / destination.name
     with TemporaryDirectory(dir=destination.parent) as tmp:

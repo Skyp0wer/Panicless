@@ -1,6 +1,6 @@
 [project]
 name = "panicless-release-core"
-version = "0.1.1rc1"
+version = "0.1.1rc2"
 description = "Local release evidence, traffic learning and protection reports for web and onion"
 readme = "README.md"
 license = "MIT"

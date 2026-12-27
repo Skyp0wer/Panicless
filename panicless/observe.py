@@ -11,14 +11,13 @@ from pathlib import Path
 from .inputs import present, read_input, unique_json
 from .models import Name, Profile, Record
 from .output import publish_pair
+from .sdk import MAX_LINE
 from .stream.checkpoint import LIMIT, owner, restore, save
 from .stream.model import SIZE, Decision, Reason
 from .stream.monitor import STALE, Monitor, Snapshot
 from .stream.report import dashboard
 from .stream.signals import Event
 from .workspace import Grant, current, database, lookup
-
-MAX_LINE = 512
 
 
 class Rejected:

@@ -1,4 +1,4 @@
-"""Verify transitions from a trusted dev8 wheel on an isolated local stack."""
+"""Verify transitions from a trusted previous wheel on an isolated local stack."""
 
 import argparse
 import json
@@ -12,24 +12,28 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from installer_check import command, request, require
+from packages_check import BASELINES
 from upgrade_check import generate, installed, signed
 
 from panicless.distribution import statement
-from panicless.stack import revision
+from panicless.stack import health, revision
+from panicless.stack import watch as supervisor
 from panicless.stack.engine import Engine, receipt
 from panicless.stack.settings import Site
+from panicless.stream.signals import SIZE
 
 
 def test_cli(root, previous):
-    require(statement(previous).version == "0.1.0.dev8", "Choose the trusted dev8 baseline")
+    baseline = statement(previous).version
+    require(baseline in BASELINES, "Choose a trusted supported baseline")
     key = root / "ephemeral"
     generate(key)
     bundle = signed(root, key, previous, "baseline")
     command(root, "upgrade", "trust", "--public-key", str(key) + ".pub")
     code = command(root, "upgrade", "inspect", "--bundle", bundle)["approval"]
     result = command(root, "upgrade", "apply", "--bundle", bundle, "--approve", code)
-    require(installed(root) == "0.1.0.dev8", "Wrong installed baseline")
-    return result["executable"]
+    require(installed(root) == baseline, "Wrong installed baseline")
+    return result["executable"], baseline
 
 
 def interrupt(site):
@@ -47,8 +51,28 @@ def interrupt(site):
             raise ValueError("Did not hit the interruption")
 
 
+def trained(listener):
+    # Compare learned data, not just counters. Restarts deliberately clear flow continuity.
+    _, sample = health.snapshot(listener["ports"]["observer"])
+    state = sample.state
+    require(
+        listener["ok"]
+        and sample.storage_ok
+        and sample.delivery == "live"
+        and state.initial
+        and state.active
+        and state.groups == 8
+        and state.alerts == 1
+        and state.open_alert
+        and state.last_alert
+        and any(c.direction == ("session", True) for c in state.last_alert.changes),
+        "Missing trained profile or pending alert",
+    )
+    return (state.scope, state.initial, state.active, state.history, state.last_alert)
+
+
 def check(root, previous):
-    old = test_cli(root, previous)
+    old, baseline = test_cli(root, previous)
     command(root, "init", "--example", "myshop", "--yes", executable=old)
     site = Site(root / "panicless.json")
 
@@ -61,24 +85,27 @@ def check(root, previous):
         initial = command(root, "up", executable=old)["listeners"][0]
         before = receipt(site)
         port = initial["ports"]["gateway"]
-        for _ in range(40):
+        # Learn the catalog, then make a visible change with harmless session reads.
+        for _ in range(6 * SIZE):
             request(port, "/api/products", 200)
+        for _ in range(2 * SIZE):
+            request(port, "/api/me", 200)
         _, viewer = request(port, "/api/login", 200, {"role": "viewer"})
         request(port, "/api/orders", 201, {"product_id": 1, "quantity": 2}, viewer)
-        require(command(root, "doctor")["listeners"][0]["groups"] == 2, "Missing observations")
+        reference = trained(command(root, "doctor")["listeners"][0])
         start = time.monotonic()
         after = refresh("--build", expected="updated")
         applied = round(time.monotonic() - start, 2)
         current = receipt(site)
         require(before.images["observer"] != current.images["observer"], "No real upgrade")
-        require(after["groups"] == 2 and after["events"], "Lost profile on upgrade")
-        refresh(expected="unchanged")
+        require(trained(after) == reference and after["events"], "Lost profile on upgrade")
+        require(trained(refresh(expected="unchanged")) == reference, "Lost on no-op")
         command(root, "mode", "learn")
         start = time.monotonic()
         back = refresh("--rollback", expected="rollback")
         elapsed = round(time.monotonic() - start, 2)
         require(receipt(site).images == before.images, "Old images missing")
-        require(back["mode"] == "learn" and back["groups"] == 2, "Old mode restored")
+        require(back["mode"] == "learn" and trained(back) == reference, "Old mode restored")
         interrupt(site)
         held = command(root, "watch", "--once", "--repair", expected=2)
         require(
@@ -91,21 +118,69 @@ def check(root, previous):
         recovered = refresh("--recover", expected="recovered")
         recovery = round(time.monotonic() - start, 2)
         require(receipt(site).images == before.images, "Interrupted change not reversed")
-        require(recovered["groups"] == 2 and recovered["mode"] == "learn", "Lost after recovery")
+        require(
+            trained(recovered) == reference and recovered["mode"] == "learn", "Lost after recovery"
+        )
         final = refresh(expected="updated")
-        require(receipt(site).images == current.images and final["groups"] == 2, "Lost on reapply")
+        require(
+            receipt(site).images == current.images and trained(final) == reference,
+            "Lost on reapply",
+        )
         latest = final["ports"]["gateway"]
         request(latest, "/api/orders", 201, {"product_id": 2, "quantity": 1}, viewer)
         _, manager = request(latest, "/api/login", 200, {"role": "manager"})
         csv, _ = request(latest, "/api/orders/export", 200, cookie=manager)
         require(len(csv.splitlines()) == 4, "Expected both valid purchases and the fixture order")
-        command(root, "watch", "--once")
+        watch = command(root, "watch", "--once", expected=2)
+        require(
+            watch["active"] == {"web": ["drift"], "onion": [], "service": []}
+            and not watch["repaired"]
+            and not watch["pending"]
+            and not watch["processed"],
+            "Expected only the pre-existing traffic alert",
+        )
+
+        # A deliberate stop during a second interruption must take priority over recovery.
+        refresh("--rollback", expected="rollback")
+        interrupt(site)
+        # Reproduce a down interrupted after recording the owner's intent, while
+        # Compose still has live containers. No destructive operation is requested.
+        with site.lock():
+            supervisor.store_switch(site, False)
+            recorded = receipt(site)
+        incomplete = command(root, "refresh", "--recover", expected=2)
+        require(
+            "panicless down" in incomplete["error"]
+            and revision.read(site).pending
+            and receipt(site) == recorded,
+            "A stop request was mistaken for a completed shutdown",
+        )
+        command(root, "down")
+        stopped = command(root, "refresh", "--recover")
+        require(stopped["change"] == "stopped" and not stopped["listeners"], "Unwanted start")
+        with site.lock():
+            engine = Engine(site)
+            engine.connect()
+            require(not engine.invoke(receipt(site), "ps", "--quiet"), "Still running")
+            require(not revision.read(site).pending, "Unfinished rollback")
+            require(receipt(site).images == before.images, "Wrong stopped images")
+        resumed = command(root, "up", "--offline")["listeners"][0]
+        require(
+            trained(resumed) == reference and resumed["mode"] == "learn", "Lost after explicit up"
+        )
+        require(receipt(site).images == current.images, "Wrong images after restart")
         return dict(
             ok=True,
-            baseline="0.1.0.dev8",
+            baseline=baseline,
+            incomplete_stop_rejected=True,
+            stopped_recovery=True,
+            explicit_restart=True,
             different_observer=True,
             cycle=["updated", "unchanged", "rollback", "interrupted", "recovered", "updated"],
-            groups=2,
+            groups=8,
+            learned_profile_unchanged=True,
+            open_alert_preserved=True,
+            watch_flags=watch["active"]["web"],
             preserved_mode="learn",
             normal_purchases=2,
             preserved_session=True,

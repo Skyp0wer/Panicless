@@ -64,7 +64,12 @@ def record_demo(engine, running, job, health):
         if saved.model_copy(update={"events": []}) != job:
             raise ValueError("Wrong receipt")
         return saved
-    checked = run_demo(engine, running, job, health)
+    try:
+        checked = run_demo(engine, running, job, health)
+    except ValueError as exc:
+        # The packet has already passed validation. A missing runtime confirmation
+        # must roll the deployment back without quarantining its valid job.
+        raise SetupError("MyShop не подтвердил проверку. Задание осталось в очереди.") from exc
     save_file(file, checked.model_dump_json().encode(), create=True)
     return checked
 

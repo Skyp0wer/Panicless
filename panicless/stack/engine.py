@@ -12,6 +12,28 @@ from .compose import Deployment, image_name
 from .settings import SetupError, Site, encode, save_file
 
 
+def _loopback_port(raw: str, inside: int, requested: int) -> int | None:
+    try:
+        bindings = unique_json(raw)
+    except ValueError:
+        return None
+    if not isinstance(bindings, dict):
+        return None
+    exposed = bindings.pop(f"{inside}/tcp", None)
+    if any(v not in (None, []) for v in bindings.values()):
+        return None
+    if not isinstance(exposed, list) or len(exposed) != 1:
+        return None
+    rule = exposed[0]
+    if not isinstance(rule, dict) or rule.get("HostIp") != "127.0.0.1":
+        return None
+    value = rule.get("HostPort")
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{3,4}", value):
+        return None
+    port = int(value)
+    return port if 1024 <= port <= 65535 and requested in (0, port) else None
+
+
 class Engine:
     def __init__(self, site: Site):
         self.site = site
@@ -70,7 +92,7 @@ class Engine:
             raise SetupError("Проверьте локальный Docker, Compose и доступ к контейнерам.")
         return proc.stdout.decode().strip()
 
-    def connect(self):
+    def connect(self, *, allow_legacy=False):
         target = self.env.get("DOCKER_HOST")
         if target and not target.startswith("unix:///"):
             raise SetupError("Нужен локальный контекст Docker с Unix-сокетом.")
@@ -82,7 +104,14 @@ class Engine:
         parsed = re.match(r"^v?(\d+)\.(\d+)", version)
         if not parsed or tuple(map(int, parsed.groups())) < (2, 20):
             raise SetupError("Нужен Docker Compose версии 2.20 или новее.")
+        if not allow_legacy and not self.local_ports(server):
+            raise SetupError("Для локальных портов нужен Docker Engine 28+. Обновите Docker.")
         return server, version
+
+    @classmethod
+    def local_ports(cls, server: str) -> bool:
+        """Engine 28 fixed the loopback publication boundary on bridge networks."""
+        return int(cls.version(server).split(".")[0]) >= 28
 
     @staticmethod
     def version(value: str) -> str:
@@ -141,10 +170,21 @@ class Engine:
                 temp = Path(directory)
                 for name, body in context.items():
                     path = temp / name
-                    if not path.resolve().is_relative_to(temp):
+                    if (
+                        Path(name).is_absolute()
+                        or ".." in Path(name).parts
+                        or path.resolve() != path
+                    ):
                         raise ValueError("Invalid asset")
-                    path.parent.mkdir(parents=True, exist_ok=True)
+                    # Docker COPY preserves host modes, but services run as other UIDs.
+                    # Only distribution assets inside this private staging tree are normalized.
+                    directory_path = temp
+                    for part in Path(name).parts[:-1]:
+                        directory_path /= part
+                        directory_path.mkdir(exist_ok=True)
+                        directory_path.chmod(0o755)
                     path.write_bytes(body)
+                    path.chmod(0o644)
                 self.run(
                     "build",
                     "--pull=false",
@@ -192,6 +232,11 @@ class Engine:
             cycle=previous.cycle if consistent else None,
         )
 
+    def confirm_down(self, deployment: Deployment):
+        # The owner's requested state may have been saved before Compose finished.
+        if self.invoke(deployment, "ps", "--all", "--quiet"):
+            raise SetupError("Остановка не подтверждена. Повторите panicless down.")
+
     def purge_profiles(self):
         # Only the installation's own, detached older named volumes.
         labels = (
@@ -227,6 +272,8 @@ class Engine:
             # Verify image, owner, settings and loopback binding BEFORE contacting a port.
             template = (
                 '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} '
+                '{{index .Config.Labels "com.docker.compose.service"}} '
+                '{{index .Config.Labels "io.panicless.ingress"}} '
                 '{{index .Config.Labels "io.panicless.settings"}} '
                 "{{json .NetworkSettings.Ports}}"
             )
@@ -234,22 +281,15 @@ class Engine:
                 "inspect", "--type", "container", "--format", template, ident, optional=True
             )
             expected = (
-                f"sha256:{deployment.images[key]} {self.site.project} "
+                f"sha256:{deployment.images[key]} {self.site.project} {service} {ingress} "
                 + settings[service]["labels"]["io.panicless.settings"]
                 + " "
             )
             if not info.startswith(expected):
                 continue
-            bindings = unique_json(info[len(expected) :])
-            if not isinstance(bindings, dict):
-                continue
-            exposed = bindings.get(f"{inside}/tcp")
-            if not exposed or len(exposed) != 1 or exposed[0].get("HostIp") != "127.0.0.1":
-                continue
-            if any(v for k, v in bindings.items() if k != f"{inside}/tcp"):
-                continue
-            value = int(exposed[0]["HostPort"])
-            if 1024 <= value <= 65535:
+            listener = deployment.config.listeners[ingress]
+            requested = listener.port if key == "gateway" else listener.panel_port
+            if (value := _loopback_port(info[len(expected) :], inside, requested)) is not None:
                 ports[key] = value
         return ports
 

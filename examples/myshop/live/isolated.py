@@ -4,17 +4,20 @@ Only the bundled Compose files are rendered. No arbitrary host, path, port or
 existing Compose project can be selected in isolated mode.
 """
 
+import argparse
 import os
 import re
 import subprocess
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from panicless.inputs import unique_json
-from panicless.stack.settings import encode, save_file
+from panicless.inputs import read_input, unique_json
+from panicless.stack.engine import Engine
+from panicless.stack.settings import SetupError, encode, save_file
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -38,6 +41,17 @@ IMAGES = {
 }
 BINDINGS = {"waf": (8080, 18765), "observer": (8090, 18766)}
 LABEL = "io.panicless.acceptance"
+FIXTURES = {
+    "check_shop.py",
+    "defense/cases.py",
+    "defense/commerce.py",
+    "defense/trace.conf.template",
+    "defense/workload.py",
+    "traffic/journey.py",
+    "traffic/safety.py",
+    "traffic/traffic.conf.template",
+    "onion/stream_check.py",
+}
 
 
 def environment():
@@ -90,6 +104,21 @@ class Lab:
 
     def tag(self, role):
         return self.project + ":" + role
+
+    def fixture(self, item):
+        """Mount a private copy readable by the container UID even under umask 077."""
+        source = Path(item["source"])
+        path = source.resolve(strict=True)
+        if (
+            not item.get("read_only")
+            or path != source
+            or path.relative_to(HERE).as_posix() not in FIXTURES
+        ):
+            raise ValueError("Unexpected test mount")
+        dest = self.path / ("fixture-" + uuid4().hex)
+        save_file(dest, read_input(path), create=True)
+        dest.chmod(0o444)
+        return str(dest)
 
     def render(self, project, files):
         if project != self.project and not PROJECT.fullmatch(project):
@@ -151,11 +180,8 @@ class Lab:
                     item["type"] == "volume" and item["source"] not in config.get("volumes", {})
                 ):
                     raise ValueError("Unexpected mount type or volume")
-                if item["type"] == "bind" and (
-                    not item.get("read_only")
-                    or not Path(item["source"]).resolve(strict=True).is_relative_to(HERE)
-                ):
-                    raise ValueError("Unexpected test mount")
+                if item["type"] == "bind":
+                    item["source"] = self.fixture(item)
             if project == self.project and service in BINDINGS:
                 internal, original = BINDINGS[service]
                 (binding,) = row["ports"]
@@ -207,6 +233,12 @@ class Lab:
         for name in sorted(roles):
             if run(["docker", "image", "inspect", self.tag(name)], required=False).returncode == 0:
                 raise ValueError("Image name already in use")
+        server = run(["docker", "version", "--format", "{{.Server.Version}}"]).stdout.strip()
+        try:
+            if not Engine.local_ports(server):
+                raise ValueError("Docker Engine 28+ required")
+        except SetupError as exc:
+            raise ValueError("Unknown Docker Engine version") from exc
         self.command(self.project, ["-f", str(HERE / "compose.yaml")])
         self.built = roles
         self.main("build", "shop", "observer", "waf", timeout=1200)
@@ -282,3 +314,27 @@ def disposable(*, tor=False, measure=False):
                 lab.stop()
             finally:
                 LIVE.reset(token)
+
+
+def execute(task, *, tor=False, measure=False):
+    """Run on a disposable shop. Startup and cleanup errors must never trigger fallback."""
+    try:
+        with disposable(tor=tor, measure=measure):
+            return task()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print(
+            "Не удалось выполнить проверку на отдельном стенде Docker. "
+            "Проверьте доступность Docker, свободное место и завершение очистки.",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def benchmark(task, *, measure=False):
+    parser = argparse.ArgumentParser(description="Измерение на MyShop", allow_abbrev=False)
+    parser.add_argument(
+        "--isolated", action="store_true", help="Временный магазин на свободных портах"
+    )
+    if parser.parse_args().isolated:
+        return execute(task, measure=measure)
+    return task()

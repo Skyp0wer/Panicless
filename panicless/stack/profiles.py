@@ -7,8 +7,7 @@ collector image, with no network or access to Docker or the host filesystem.
 from hashlib import sha256
 
 from ..inputs import CONFIG_LIMIT, present, read_input, unique_json
-from ..stream.checkpoint import LIMIT
-from ..stream.model import State
+from ..stream.checkpoint import LIMIT, decode
 from .compose import image_name
 from .settings import SetupError, encode, fingerprint, private_dir, save_file
 
@@ -91,9 +90,10 @@ def transfer(engine, active, ingress, *, data=None):
     ).encode()
     if not result or len(result) > LIMIT or data is not None and result != data:
         raise SetupError("Не удалось сверить записанный профиль.")
-    profile = State.model_validate(unique_json(result))
-    if profile.scope != active.scope(ingress):
-        raise SetupError("Получен профиль другого развёртывания.")
+    try:
+        decode(result, active.scope(ingress))
+    except ValueError as exc:
+        raise SetupError("Не удалось подтвердить профиль развёртывания.") from exc
     return result
 
 
@@ -110,14 +110,20 @@ def stage(site, active, profiles: dict[str, bytes]):
     save_file(site.data / "restore-pending.json", data, create=True)
 
 
+def awaiting_hydration(site):
+    """Until the profile handoff finishes, only explicit up may start containers."""
+    return present(site.data / "restore-pending.json") or (
+        present(site.data / "restore-profiles")
+        and not present(site.data / "profiles-restored.json")
+    )
+
+
 def hydrate(engine, active):
     """Retry-safe. Never write into a running collector or replace a differing profile."""
     site = engine.site
     pending = site.data / "restore-pending.json"
     if not present(pending):
-        if present(site.data / "restore-profiles") and not present(
-            site.data / "profiles-restored.json"
-        ):
+        if awaiting_hydration(site):
             raise SetupError("Не найдено подтверждение восстановления профилей.")
         return
     folder = private_dir(site.data / "restore-profiles")
@@ -135,9 +141,12 @@ def hydrate(engine, active):
     services = []
     for k in keys:
         data = read_input(folder / (k + ".json"), LIMIT)
-        state = State.model_validate(unique_json(data))
-        if state.scope != active.scope(k) or sha256(data).hexdigest() != index["digests"][k]:
+        if sha256(data).hexdigest() != index["digests"][k]:
             raise SetupError("Нарушена целостность копии профиля.")
+        try:
+            decode(data, active.scope(k))
+        except ValueError as exc:
+            raise SetupError("Сохранённый профиль не соответствует установке.") from exc
         payload[k] = data
         services.append("observer-" + k)
     signature = active.builds["observer"]

@@ -74,6 +74,7 @@ def restore(engine, journal, *, enabled):
         check.update(kind="refresh", change="recovered")
     else:
         # An explicit down takes precedence over --recover, including after a crash.
+        engine.confirm_down(before)
         save_file(site.data / "running.json", encode(before.model_dump()))
         check = dict(
             ok=True, kind="refresh", change="stopped", project=site.config.project, listeners=[]

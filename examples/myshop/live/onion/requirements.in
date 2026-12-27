@@ -2,5 +2,5 @@
 typeguard==4.3.0
 tomli-w==1.2.0
 rpyc==6.0.2
-paramiko==4.0.0
+paramiko==5.0.0
 PySocks==1.7.1

@@ -14,4 +14,8 @@ ENV MYSHOP_EXPORT_GUARD=enforce MYSHOP_ORDER_GUARD=enforce
 # without restarting the in-memory order service for a proxy-only update.
 COPY --from=storefront /shop.js /etc/nginx/myshop/shop.js
 RUN echo 'location = /shop.js { root /etc/nginx/myshop; }' >> /etc/nginx/templates/includes/location_common.conf.template
+RUN chmod 0644 /etc/nginx/myshop/shop.js /etc/nginx/myshop-export.js \
+    /etc/nginx/templates/conf.d/logging.conf.template \
+    /etc/nginx/templates/includes/cors.conf.template \
+    /etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
 USER nginx

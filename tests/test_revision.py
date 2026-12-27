@@ -6,7 +6,7 @@ import pytest
 from test_rollout import incoming, runtime
 from test_rollout import site as site
 
-from panicless.stack import cli, revision, watch
+from panicless.stack import cli, discovery, revision, watch
 from panicless.stack.engine import Engine, activate, receipt
 from panicless.stack.mode import Policy
 from panicless.stack.settings import SetupError
@@ -25,13 +25,15 @@ def stack(site, monkeypatch):
         return (field[0] * 64,) * 2
 
     def invoke(_, d, *args, **kw):
+        if args == ("ps", "--all", "--quiet"):
+            return ""
         assert args[0] == "up" and "--no-build" in args
         calls.append(d)
 
     def report(_, d, **kw):
         return dict(ok=True, kind="doctor", listeners=[], project=site.config.project)
 
-    monkeypatch.setattr(Engine, "connect", lambda *_: None)
+    monkeypatch.setattr(Engine, "connect", lambda *_a, **_kw: None)
     monkeypatch.setattr(Engine, "label", label)
     monkeypatch.setattr(Engine, "invoke", invoke)
     monkeypatch.setattr(Engine, "prepare", lambda _, **kw: next_one)
@@ -154,3 +156,66 @@ def test_no_change_if_images_missing_or_wrong_config(site, stack, monkeypatch):
         with pytest.raises(SetupError):
             revision.run(engine, before, enabled=True)
         assert calls == [before] and receipt(site) == before and not revision.read(site).pending
+
+
+@pytest.mark.parametrize("target", ["learn", "observe", "protect", "strict"])
+def test_mode_never_starts_an_intentionally_stopped_installation(site, stack, monkeypatch, target):
+    _, before, _, calls = stack
+    with site.lock():
+        watch.store_switch(site, False)
+    monkeypatch.setattr(
+        discovery,
+        "report",
+        lambda *_: {"ok": True, "listeners": [{"ingress": "web", "ok": True}]},
+    )
+    args = Namespace(command="mode", config=site.path, target=target, ingress="web", approve=None)
+    with pytest.raises(SetupError, match="остановлена"):
+        cli.execute(args)
+    assert calls == [before] and receipt(site) == before and not watch.wanted(site)
+
+
+@pytest.mark.parametrize(
+    "raw", [b'{"running": 1}', b'{"running": 1.0}', b'{"running": true, "unknown": 1}']
+)
+def test_only_explicit_boolean_enables_a_recorded_switch(site, raw):
+    with site.lock():
+        (site.data / "desired.json").write_bytes(raw)
+        assert not watch.wanted(site)
+
+
+@pytest.mark.parametrize("reason", ["present", "unknown"])
+def test_failed_stop_keeps_transition_recoverable(site, stack, monkeypatch, reason):
+    engine, before, target, calls = stack
+    with site.lock(), monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+
+        def stop(*args):
+            raise KeyboardInterrupt
+
+        m.setattr(revision, "report", stop)
+        revision.run(engine, before, enabled=True)
+    assert receipt(site) == target and revision.read(site).pending.before == before
+
+    def incomplete(self, deployment, *args, **kw):
+        if args[0] == "down":
+            assert "--volumes" not in args
+            return ""
+        assert args == ("ps", "--all", "--quiet")
+        if reason == "present":
+            return "a" * 64
+        raise SetupError("Не удалось получить состояние Docker")
+
+    with monkeypatch.context() as m:
+        m.setattr(Engine, "invoke", incomplete)
+        m.setattr(Engine, "purge_profiles", lambda *_: pytest.fail("Premature profile cleanup"))
+        with pytest.raises(SetupError):
+            cli.execute(Namespace(command="down", config=site.path, purge=True))
+        assert not watch.wanted(site)
+        with site.lock():
+            with pytest.raises(SetupError):
+                revision.run(engine, target, enabled=False, recover=True)
+            assert receipt(site) == target and revision.read(site).pending
+    with site.lock():
+        recovered = revision.run(engine, target, enabled=False, recover=True)
+    assert recovered["change"] == "stopped"
+    assert receipt(site) == before and not revision.read(site).pending and not watch.wanted(site)
+    assert calls == [before, target]

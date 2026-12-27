@@ -5,14 +5,16 @@ import re
 from datetime import UTC, datetime
 from http.client import HTTPConnection
 
+from ..inputs import unique_json
 from ..models import Event, Observation
+from .health import read_response
 from .jobs import Job
 
 AUDIT = """import json,sys
 from collections import deque
 with open('/tmp/myshop-audit.jsonl') as f:
     rows=[r for r in map(json.loads,deque(f,128)) if r['id']==sys.argv[1]]
-assert len(rows)==1
+if len(rows)!=1: raise ValueError("Missing or repeated audit record")
 r=rows[0]
 print(json.dumps([r['build'],r['ingress'],r['role'],r['decision']]))
 """
@@ -27,12 +29,19 @@ def request(port, path, *, role=None, cookie=""):
     try:
         client.request("POST" if body else "GET", path, body, headers)
         r = client.getresponse()
-        payload = r.read(128 * 1024)
-        if r.getheader("X-Panicless-Upstream") != "1":
+        values, payload = read_response(r, 128 * 1024)
+        if values.get("x-panicless-upstream") != "1":
             raise ValueError("No application response")
         return r.status, r.headers, payload
     finally:
         client.close()
+
+
+def _one(headers, key):
+    values = headers.get_all(key, [])
+    if len(values) != 1:
+        raise ValueError("Expected a single application header")
+    return values[0]
 
 
 def check(engine, deployment, ingress, port, role):
@@ -52,31 +61,33 @@ def check(engine, deployment, ingress, port, role):
     ) != (f"sha256:{deployment.images['app']} {engine.site.project} {service}"):
         raise ValueError("Wrong demonstration")
     status, h, body = request(port, "/api/login", role=role)
-    cookie = h.get("Set-Cookie", "").split(";", 1)[0]
-    if (
-        status != 200
-        or json.loads(body) != {"role": role}
-        or not re.fullmatch(r"myshop_session=[A-Za-z0-9_-]{43}", cookie)
-    ):
-        raise ValueError("Test role not established")
+    cookie = _one(h, "Set-Cookie").split(";", 1)[0]
+    if not re.fullmatch(r"myshop_session=[A-Za-z0-9_-]{43}", cookie):
+        raise ValueError("Test session not established")
     try:
+        if status != 200 or unique_json(body) != {"role": role}:
+            raise ValueError("Test role not established")
         status, h, body = request(port, "/api/orders/export", cookie=cookie)
         decision = {200: "allow", 403: "deny"}.get(status)
-        ref = h.get("X-Evidence-Id", "")
+        ref = _one(h, "X-Evidence-Id")
         if (
             not decision
-            or h.get("X-Decision") != decision
+            or _one(h, "X-Decision") != decision
             or not re.fullmatch(r"[a-f0-9]{32}", ref)
             or decision == "allow"
-            and not body.startswith(b"id,product_id,quantity,total")
+            and not body.startswith(
+                (b"id,product_id,quantity,total\r\n", b"id,product_id,quantity,total\n")
+            )
         ):
             raise ValueError("Unconfirmed decision")
         record = engine.run("exec", ident, "python", "-c", AUDIT, ref)
-        if json.loads(record) != ["C", ingress, role, decision]:
+        if unique_json(record) != ["C", ingress, role, decision]:
             raise ValueError("No corroborating record")
         return decision, ref
     finally:
-        request(port, "/api/logout", cookie=cookie)
+        status, _, body = request(port, "/api/logout", cookie=cookie)
+        if status != 200 or unique_json(body) != {"role": None}:
+            raise ValueError("Test session did not close")
 
 
 def run_demo(engine, deployment, job: Job, health: dict) -> Job:

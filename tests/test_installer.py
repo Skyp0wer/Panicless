@@ -1,9 +1,11 @@
 """Safety properties at the CLI, configuration, engine and reporting boundaries."""
 
 import json
+import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -226,7 +228,7 @@ def test_ports_require_owned_image_and_loopback(site, monkeypatch):
 
     def ports(owner=site.project, local="127.0.0.1", digest=d.images["gateway"]):
         mapping = json.dumps({"8080/tcp": [{"HostIp": local, "HostPort": "40123"}]})
-        reply = f"sha256:{digest} {owner} {match} {mapping}"
+        reply = f"sha256:{digest} {owner} gateway-web web {match} {mapping}"
         monkeypatch.setattr(e, "run", lambda *_a, **_k: reply)
         return e.ports(d, "web")
 
@@ -268,6 +270,7 @@ def test_failed_change_keeps_old_receipt_and_reactivates(site, monkeypatch):
         "storage",
         "pulse",
         "role",
+        "invalid_body",
         "canary",
         "gateway",
         "observer",
@@ -304,7 +307,9 @@ def test_no_false_doctor_confirmation(site, monkeypatch, missing):
         return (
             200,
             h,
-            json.dumps({"build": "C", "ingress": "onion" if missing == "role" else "web"}),
+            "{"
+            if missing == "invalid_body"
+            else json.dumps({"build": "C", "ingress": "onion" if missing == "role" else "web"}),
         )
 
     monkeypatch.setattr(health, "fetch", fetch)
@@ -312,5 +317,115 @@ def test_no_false_doctor_confirmation(site, monkeypatch, missing):
     ports.pop(missing, None)
     result = health.examine(config, "web", ports)
     assert result["ok"] == (missing == "none")
+    if missing == "invalid_body":
+        assert not result["application"]
     if result["ok"]:
         assert result["learning"] == "warming"
+
+
+@pytest.mark.parametrize("role", ["app", "observer", "gateway"])
+@pytest.mark.parametrize("mask", [0o077, 0o027, 0o002])
+def test_unprivileged_images_receive_readable_distribution_only(site, role, mask, monkeypatch):
+    context = contexts(site.config)[role]
+    engine = Engine(site)
+    seen = []
+
+    def build(operation, *args, **_):
+        assert operation == "build"
+        root = Path(args[-1])
+        assert root.parent == site.data and root.stat().st_mode & 0o777 == 0o700
+        assert site.data.stat().st_mode & 0o777 == 0o700
+        assert site.path.stat().st_mode & 0o777 == 0o600
+        for file in root.rglob("*"):
+            if file.is_dir():
+                assert file.stat().st_mode & 0o777 == 0o755
+            else:
+                assert file.stat().st_mode & 0o777 == 0o644
+                assert file.read_bytes() == context[file.relative_to(root).as_posix()]
+        seen.append(root)
+
+    monkeypatch.setattr(engine, "run", build)
+    monkeypatch.setattr(
+        engine,
+        "label",
+        lambda _, optional=False: ("", "") if optional else ("a" * 64, tag(context)),
+    )
+    with site.lock():
+        before = os.umask(mask)
+        try:
+            assert engine.build(role, context) == (tag(context), "a" * 64)
+        finally:
+            assert os.umask(before) == mask
+    assert len(seen) == 1 and not seen[0].exists()
+
+
+@pytest.mark.parametrize(
+    "role,inner,assigned", [("gateway", 8080, 40231), ("observer", 8090, 40232)]
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "service",
+        "ingress",
+        "stale",
+        "extra",
+        "multiple",
+        "missing",
+        "invalid",
+        "scalar",
+        "empty",
+        "number",
+        "signed",
+        "prefixed",
+        "reserved",
+        "high",
+        "ok",
+    ],
+)
+def test_doctor_only_uses_the_configured_endpoint(site, monkeypatch, role, inner, assigned, case):
+    site.config.listeners["onion"] = Listener(port=40231, panel_port=40232)
+    e = Engine(site)
+    d = runtime(site.config)
+    service = role + "-onion"
+    monkeypatch.setattr(e, "invoke", lambda _d, *a, **_k: "a" * 64 if a[-1] == service else "")
+    match = d.spec(site)["services"][service]["labels"]["io.panicless.settings"]
+    port = str(assigned)
+    bad = {
+        "number": assigned,
+        "signed": "+" + port,
+        "prefixed": "0" + port,
+        "stale": "40311",
+        "reserved": "80",
+        "high": "65536",
+    }
+    rule = {"HostIp": "127.0.0.1", "HostPort": bad.get(case, port)}
+    if case == "missing":
+        del rule["HostPort"]
+    entry = {"multiple": [rule, rule], "empty": [None], "scalar": 1}.get(case, [rule])
+    data = {f"{inner}/tcp": entry, "80/tcp": [rule] if case == "extra" else None}
+
+    def inspect(*args, **kwargs):
+        template = args[-2]
+        labels = [site.project]
+        if "com.docker.compose.service" in template:
+            labels.append(role + "-web" if case == "service" else service)
+        if "io.panicless.ingress" in template:
+            labels.append("web" if case == "ingress" else "onion")
+        payload = "{" if case == "invalid" else json.dumps(data)
+        return " ".join(["sha256:" + d.images[role], *labels, match, payload])
+
+    monkeypatch.setattr(e, "run", inspect)
+    assert e.ports(d, "onion") == ({role: assigned} if case == "ok" else {})
+
+
+@pytest.mark.parametrize("count", ["", "-1", "+1", " 1", "1_2", "01", "9" * 20, "5", "0"])
+def test_doctor_pulse_is_a_bounded_decimal(site, monkeypatch, count):
+    now = int(time.time())
+    reading = Monitor(State(scope=site.config.scope("web")), now).snapshot(now)
+    headers = {"content-type": "application/json", "x-panicless-pulses": count}
+    monkeypatch.setattr(health, "fetch", lambda *a: (200, headers, reading.model_dump_json()))
+    if count in ("5", "0"):
+        assert health.snapshot(40231) == (int(count), reading)
+    else:
+        with pytest.raises(ValueError):
+            health.snapshot(40231)

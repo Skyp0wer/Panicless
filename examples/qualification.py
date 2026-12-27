@@ -7,10 +7,11 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
-from panicless.inputs import read_input, unique_json
+from panicless.distribution import statement
+from panicless.inputs import present, read_input, unique_json
 from panicless.stack.settings import SetupError, encode, save_file
 
-from . import packages_check, review, source_identity, validation
+from . import maintenance_check, packages_check, review, source_identity, validation
 from .myshop.live.runner import PACKAGE
 from .showcase.verify import inventory
 from .validation import require
@@ -47,7 +48,8 @@ class Pending(Exception):
 
 
 class Evidence:
-    def __init__(self, root):
+    def __init__(self, root, artifacts=None):
+        self.artifacts = artifacts
         self.root = root.resolve(strict=True)
         self.refs = {}
         self.info = self.json("acceptance.json")
@@ -199,7 +201,28 @@ def controlled(ev, key):
                 "failed_transition_keeps_verified_previous",
                 "interrupt_keeps_barrier_until_recovery",
                 "restored_reports_reviews_and_learning",
+                "incomplete_history_is_never_published",
+                "verify_each_release_with_late_events_junit_and_reused_deployment_names",
+                "unconfirmed_demo_retries_same_valid_job_after_rollback",
+                "installed_dependencies_bound_to_receipt",
+                "failed_stop_keeps_transition_recoverable",
+                "recover_valid_unversioned_history_and_read_while_wal_is_open",
+                "mode_never_starts_an_intentionally_stopped_installation",
+                "pending_profiles_never_trigger_repair_before_first_up",
+                "unprivileged_images_receive_readable_distribution_only",
+                "doctor_only_uses_the_configured_endpoint",
             )
+            if (
+                not present(ev.root / "maintenance.json")
+                or not ev.artifacts
+                or not all(ev.artifacts)
+            ):
+                raise Pending("Нужны maintenance.json, архив и два проверенных wheel")
+            archive, wheel, previous = ev.artifacts
+            package = packages_check.verify(archive, wheel)
+            require(package["source_sha256"] == ev.info["source_sha256"])
+            data = ev.json("maintenance.json")
+            return maintenance_check.validate(data, package, statement(previous))
         case "M11":
             if "performance" not in ev.info:
                 raise Pending("Ожидаются парные замеры с лимитами 2 CPU и 2 ГиБ")
@@ -280,11 +303,11 @@ def evaluate(ev, args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True, help="Каталог завершённой приёмки")
-    for option in ("archive", "wheel", "phone", "install", "out"):
+    for option in ("archive", "wheel", "previous", "phone", "install", "out"):
         parser.add_argument("--" + option, type=Path)
     args = parser.parse_args(argv)
     try:
-        summary = evaluate(Evidence(args.run), args)
+        summary = evaluate(Evidence(args.run, (args.archive, args.wheel, args.previous)), args)
         if args.out:
             save_file(args.out, encode(summary), create=True)
         print(

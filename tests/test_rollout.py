@@ -7,7 +7,7 @@ from shutil import copytree
 
 import pytest
 
-from panicless.stack import jobs, rollout, watch
+from panicless.stack import cli, demo_checks, jobs, rollout, watch
 from panicless.stack.compose import Deployment
 from panicless.stack.engine import Engine
 from panicless.stack.settings import Listener, Origin, SetupError, Site, initialize
@@ -134,7 +134,7 @@ def test_rejected_packet_never_executes_or_becomes_proof(site, monkeypatch):
         path = jobs.enqueue(site, incoming(site))
         path.write_bytes(b'{"run":"unexpected"}')
         monkeypatch.setattr(watch, "receipt", lambda _: runtime(site.config))
-        monkeypatch.setattr(Engine, "connect", lambda *_: None)
+        monkeypatch.setattr(Engine, "connect", lambda *_a, **_kw: None)
         monkeypatch.setattr(watch, "report", lambda *a: {"ok": True, "listeners": []})
         record = watch.tick(site)
         assert not record["ok"] and record["active"]["service"] == ["rejected"]
@@ -244,7 +244,7 @@ def test_journal_without_external_delivery(site, monkeypatch):
         monkeypatch.setattr(socket.socket, name, stop)
     monkeypatch.setenv("PANICLESS_TELEGRAM_BOT_TOKEN", "1:unused")
     monkeypatch.setattr(watch, "receipt", lambda _: active[-1])
-    monkeypatch.setattr(Engine, "connect", lambda *_: None)
+    monkeypatch.setattr(Engine, "connect", lambda *_a, **_kw: None)
     monkeypatch.setattr(rollout, "activate", lambda _, deployed: active.append(deployed))
     monkeypatch.setattr(watch, "report", healthy)
     monkeypatch.setattr(rollout, "report", healthy)
@@ -266,3 +266,104 @@ def test_journal_without_external_delivery(site, monkeypatch):
         assert "legacy-private-marker" not in (site.data / "service.json").read_text()
         assert (site.data / "delivery.json").read_text() == "legacy-private-marker"
         assert not list(site.data.rglob("notifications.sqlite3"))
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_unconfirmed_demo_retries_same_valid_job_after_rollback(tmp_path, monkeypatch, queued):
+    path = tmp_path / "shop.json"
+    initialize(
+        path,
+        project="myshop",
+        environment="lab",
+        origin=Origin(upstream="http://app:8000", example="myshop"),
+        listeners={"web": Listener()},
+    )
+    site = Site(path)
+    digests = {"gateway": "a" * 64, "observer": "b" * 64, "app": "c" * 64}
+    before = Deployment(config=site.config, images=digests, builds=digests)
+    stack = [before]
+    args = Namespace(
+        command="deploy",
+        config=path,
+        queue=queued,
+        sequence=2,
+        deployment="d2",
+        build="C",
+        project_file=None,
+        release=None,
+    )
+    pending = site.data / "pending" / jobs.prepare(site.config, args).name()
+    listener = dict(
+        ingress="web",
+        ports={"gateway": 30100, "observer": 30200},
+        ok=True,
+        gateway=True,
+        application=True,
+        control=True,
+        events=True,
+        storage=True,
+    )
+
+    def healthy(*_):
+        return {"ok": True, "listeners": [listener]}
+
+    def unavailable(*_):
+        raise ValueError("Unconfirmed application response")
+
+    def valid(*args):
+        return ("deny", "a" * 32) if args[-1] == "viewer" else ("allow", "b" * 32)
+
+    monkeypatch.setattr(Engine, "connect", lambda *a, **k: None)
+    for module in (cli, watch):
+        monkeypatch.setattr(module, "receipt", lambda _: stack[-1])
+    for module in (watch, rollout):
+        monkeypatch.setattr(module, "report", healthy)
+    monkeypatch.setattr(rollout, "activate", lambda engine, d: stack.append(d))
+    monkeypatch.setattr(demo_checks, "check", unavailable)
+    if queued:
+        assert cli.execute(args)["kind"] == "queued"
+        with site.lock():
+            fail = watch.tick(site)
+            assert fail["active"]["service"] == ["pending", "unavailable"]
+            assert fail["pending"] == 1 and not fail["processed"]
+    else:
+        with pytest.raises(SetupError, match="MyShop"):
+            cli.execute(args)
+    assert stack[-1] == before and stack[-2].cycle is not None
+    assert pending.is_file() and not watch.rejected(site)
+    assert rollout.latest(site) is None
+    assert not list((site.data / "receipts").iterdir())
+
+    monkeypatch.setattr(demo_checks, "check", valid)
+    with site.lock():
+        completed = watch.tick(site)
+        assert completed["ok"] and completed["processed"] == 1 and not pending.exists()
+        assert rollout.latest(site)["revision"] == 1
+        assert watch.tick(site)["processed"] == 0
+        assert len(list((site.data / "receipts").iterdir())) == 1
+
+
+def test_watch_preserves_order_and_backlog_when_limited(site, monkeypatch):
+    stack = runtime(site.config)
+    monkeypatch.setattr(Engine, "connect", lambda *_: None)
+    monkeypatch.setattr(watch, "receipt", lambda _: stack)
+    monkeypatch.setattr(watch, "report", lambda *a: {"ok": True, "listeners": []})
+    seen = []
+
+    def done(engine, active, item):
+        seen.append(item.name)
+        item.rename(site.data / item.name)
+
+    monkeypatch.setattr(watch, "apply", done)
+    with site.lock():
+        pending = site.data / "pending"
+        pending.mkdir(mode=0o700)
+        for i in reversed(range(12)):
+            (pending / f"{i:019d}-{'a' * 64}.json").touch()
+        expected = sorted(p.name for p in pending.iterdir())
+        first = watch.tick(site)
+        assert seen == expected[:8] and first["pending"] == 4 and first["processed"] == 8
+        assert first["active"]["service"] == ["pending"]
+        second = watch.tick(site)
+        assert seen == expected and not second["pending"] and second["processed"] == 4
+        assert second["ok"]

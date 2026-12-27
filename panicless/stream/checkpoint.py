@@ -25,7 +25,12 @@ def owner(directory: Path):
 def restore(path: Path, expected: Scope = SCOPE) -> State:
     if not present(path):
         return State(scope=expected)
-    state = State.model_validate(unique_json(read_input(path, LIMIT)))
+    return decode(read_input(path, LIMIT), expected)
+
+
+def decode(raw: bytes, expected: Scope) -> State:
+    """Check the exact bytes that the caller will reuse or publish."""
+    state = State.model_validate(unique_json(raw))
     if state.scope != expected:
         raise ValueError("Traffic profile belongs to a different source")
     return state

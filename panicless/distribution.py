@@ -4,12 +4,14 @@ The signing identity is selected separately by the operator. Signatures for
 declarative policy packages live in a different OpenSSH namespace.
 """
 
+import csv
 import re
 import stat
 import zlib
+from base64 import urlsafe_b64encode
 from email.parser import BytesParser
-from hashlib import sha256
-from io import BytesIO
+from hashlib import file_digest, sha256
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Annotated, Literal
 from zipfile import BadZipFile, ZipFile
@@ -51,6 +53,30 @@ class Release(Record):
         return f"panicless_release_core-{self.version}-py3-none-any.whl"
 
 
+def _record(z: ZipFile, path: str):
+    """Check the closed SHA-256 RECORD format emitted by the Panicless build."""
+    if z.getinfo(path).file_size > 1024 * 1024:
+        raise ValueError("Excessive wheel index")
+    pending = set(z.namelist())
+    rows = StringIO(z.read(path).decode("utf-8"), newline="")
+    for name, digest, size in csv.reader(rows, strict=True):
+        if name not in pending:
+            raise ValueError("Unknown or duplicate wheel entry")
+        pending.remove(name)
+        if name == path:
+            if digest or size:
+                raise ValueError("Unexpected RECORD self-reference")
+            continue
+        if size != str(z.getinfo(name).file_size):
+            raise ValueError("Incorrect file size")
+        with z.open(name) as stream:
+            actual = file_digest(stream, "sha256").digest()
+        if digest != "sha256=" + urlsafe_b64encode(actual).rstrip(b"=").decode("ascii"):
+            raise ValueError("Incorrect wheel member hash")
+    if pending:
+        raise ValueError("Incomplete wheel index")
+
+
 def inspect_wheel(release, raw):
     if len(raw) != release.bytes or sha256(raw).hexdigest() != release.sha256:
         raise SetupError("Не совпали размер или SHA-256 дистрибутива.")
@@ -80,8 +106,7 @@ def inspect_wheel(release, raw):
                 ):
                     raise ValueError("Unexpected wheel member")
                 seen.add(name.casefold())
-            if z.testzip() is not None:
-                raise ValueError("Invalid wheel entry")
+            _record(z, dist + "RECORD")
             fields = BytesParser().parsebytes(z.read(dist + "METADATA"), headersonly=True)
             commands = z.read(dist + "entry_points.txt").strip()
             if (
@@ -92,11 +117,19 @@ def inspect_wheel(release, raw):
                 != ["defusedxml<1,>=0.7.1", "pydantic<3,>=2.12"]
                 or commands != b"[console_scripts]\npanicless = panicless.__main__:main"
                 or b"Tag: py3-none-any" not in z.read(dist + "WHEEL").splitlines()
-                or not z.read(dist + "RECORD")
                 or not z.read("panicless/__main__.py")
             ):
                 raise ValueError("Incompatible wheel metadata")
-    except (BadZipFile, KeyError, EOFError, OSError, RuntimeError, ValueError, zlib.error) as exc:
+    except (
+        BadZipFile,
+        KeyError,
+        EOFError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        zlib.error,
+        csv.Error,
+    ) as exc:
         raise SetupError("Некорректный или несовместимый wheel Panicless.") from exc
 
 

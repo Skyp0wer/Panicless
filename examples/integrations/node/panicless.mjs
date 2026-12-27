@@ -2,6 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
+const MAX_LINE = 512;
 const slots = new Map(Object.entries({
   home: "home", read: "catalog", session: "session", login: "login",
   logout: "logout", list: "orders", write: "checkout", export: "export", other: "other"
@@ -45,7 +46,21 @@ export function envelope({project,environment,ingress,deployment,build}, event) 
   if (!["web","onion"].includes(ingress) || ![project,environment,deployment,build].every(valid)) {
     throw new TypeError("Invalid deployment labels");
   }
-  const parsed = JSON.parse(event);
+  if (Buffer.isBuffer(event) && event.length <= MAX_LINE + 1) event = event.toString("utf8");
+  if (typeof event !== "string" || event.length > MAX_LINE + 1) {
+    throw new TypeError("Expected one bounded SDK event");
+  }
+  const line = event.endsWith("\n") ? event.slice(0, -1) : event;
+  // This flat schema permits no colon in a name or value. Check the original
+  // tokens before JSON.parse can merge duplicate names or round a decimal.
+  if (Buffer.byteLength(line) > MAX_LINE || line.includes("\n") ||
+      line.split(":").length !== 5 || /:\s*-?\d+[.eE]/.test(line)) {
+    throw new TypeError("Expected four SDK fields with integer counters");
+  }
+  const parsed = JSON.parse(line);
+  if (!parsed || !["action","status","upstream","elapsed_ms"].every(k => Object.hasOwn(parsed,k))) {
+    throw new TypeError("Expected an SDK event");
+  }
   const kind = Array.from(slots.keys()).find(key => slots.get(key) === parsed.action);
   if (!kind || parsed.upstream !== true || Object.keys(parsed).length !== 4) {
     throw new TypeError("Expected an SDK event");

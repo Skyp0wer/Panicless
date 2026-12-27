@@ -14,7 +14,7 @@ from panicless.stack import preflight
 from panicless.stack.bundle import contexts, tag
 from panicless.stack.compose import image_name
 from panicless.stack.engine import Engine
-from panicless.stack.settings import Listener, Origin, initialize
+from panicless.stack.settings import Listener, Origin, SetupError, Site, initialize
 
 
 @pytest.fixture
@@ -142,13 +142,14 @@ def test_preflight_reports_only_actionable_errors(local, monkeypatch, capsys, ke
     assert message in cli(monkeypatch, capsys, status=2)["error"]
 
 
-def test_separate_warning_and_next_step(local, capsys):
+def test_preflight_refuses_old_docker_without_recommending_launch(local, monkeypatch, capsys):
     local["engine"] = "27.5.0+build"
     value = preflight.inspect(None)
-    assert value["upgrade_docker"]
+    assert value["upgrade_docker"] and not value["ok"] and not value["offline_ready"]
+    assert cli(monkeypatch, capsys, status=2)["upgrade_docker"]
     preflight.display(value)
     output = capsys.readouterr().out
-    assert "28+" in output and "panicless init" in output and "panicless doctor" in output
+    assert "28+" in output and "panicless up" not in output and "panicless doctor" not in output
     assert "build" not in output
 
 
@@ -174,3 +175,18 @@ def test_plain_version_outside_repository(local, monkeypatch, capsys):
 @pytest.mark.parametrize("version", ["v2.20", "2.20.1", "5.0.5-desktop.1", "29.1.0~beta.2"])
 def test_vendor_suffix(version):
     assert Engine.version(version) == version.lstrip("v").split("-")[0].split("~")[0]
+
+
+@pytest.mark.parametrize("legacy", ["v27.5.0+build", "26.0.1", "20.10.3"])
+def test_legacy_engine_allows_stop_and_snapshot_but_no_launch(local, legacy, monkeypatch, capsys):
+    path = Path("panicless.json")
+    config(path)
+    local["engine"] = legacy
+    engine = Engine(Site(path))
+    with pytest.raises(SetupError, match="28"):
+        engine.connect()
+    assert engine.connect(allow_legacy=True)[0] == legacy
+    monkeypatch.setattr(sys, "argv", ["panicless", "up", "--json"])
+    assert main() == 2
+    assert "28" in json.loads(capsys.readouterr().out)["error"]
+    assert all(c[0] in ("context", "version", "compose") for c in local["calls"])

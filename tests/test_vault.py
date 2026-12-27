@@ -31,7 +31,7 @@ def offline(site, monkeypatch):
 
     with site.lock():
         activate(None, runtime(site.config))
-    monkeypatch.setattr(Engine, "connect", lambda *_: None)
+    monkeypatch.setattr(Engine, "connect", lambda *_a, **_kw: None)
     monkeypatch.setattr(profiles, "transfer", read)
     monkeypatch.setattr(rollout, "activate", activate)
     monkeypatch.setattr(rollout, "report", lambda *_: {"ok": True, "listeners": []})
@@ -259,3 +259,25 @@ def test_legacy_snapshot_status_never_becomes_active(snapshot, tmp_path):
     assert not (restored.data / status.name).exists()
     assert (restored.data / "service.json").is_file()
     assert status.exists()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_pending_profiles_never_trigger_repair_before_first_up(
+    snapshot, tmp_path, monkeypatch, missing
+):
+    folder, digest = snapshot
+    target = tmp_path / "restored"
+    vault.restore(folder, target, digest)
+    clone = Site(target / "panicless.json")
+    with clone.lock():
+        if missing:
+            (clone.data / "restore-pending.json").unlink()
+            (clone.data / "desired.json").unlink()
+        else:
+            watch.store_switch(clone, True)
+        monkeypatch.setattr(
+            Engine, "connect", lambda *_: pytest.fail("unexpected Docker connection")
+        )
+        result = watch.tick(clone, repair=True)
+        assert "stopped" in result["active"]["service"] and not result["repaired"]
+        assert not watch.wanted(clone)

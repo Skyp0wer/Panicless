@@ -5,12 +5,15 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import get_args
 
 from .activity import Window, analyze, read_activity
 from .advisor import SCHEMA as ADVISOR_SCHEMA
 from .controls import evaluate, merge_signals, read_signals
-from .core import Batch, Policy, load_policy, read_batch, summarize
+from .core import Batch, Policy, event_matches, load_policy, read_batch, summarize
 from .decisions import SCHEMA as DECISIONS_SCHEMA
+from .inputs import unique_json
+from .junit import Outcome
 from .models import Event, Profile, Release
 from .updates import SCHEMA as UPDATE_SCHEMA
 from .updates import for_import
@@ -87,16 +90,41 @@ def _release(db: sqlite3.Connection, scope: int, release: Release) -> int:
     ).lastrowid
 
 
-def _merge(db: sqlite3.Connection, scope: int, rid: int, batch: Batch) -> bool:
+def stored_batch(db, scope: int, rid: int, release: Release, policy: Policy) -> Batch:
+    """Read the same event identities for live merges and for snapshot verification."""
+    batch = Batch(release, {}, {})
+    for row in db.execute("SELECT * FROM events WHERE release_id=?", (rid,)):
+        raw = row["body"]
+        if not isinstance(raw, str):
+            raise ValueError("Invalid stored event")
+        unique_json(raw)
+        event = Event.model_validate_json(raw)
+        slot = row["ingress"], row["case_id"]
+        if (
+            row["scope"] != scope
+            or row["event_id"] != event.id
+            or slot != (event.data.ingress, event.data.case)
+            or not event_matches(event, policy, release)
+            or slot in batch.events
+        ):
+            raise ValueError("Stored event is inconsistent with its release")
+        batch.events[slot] = event
+    for row in db.execute("SELECT * FROM junit WHERE release_id=?", (rid,)):
+        slot = row["ingress"], row["case_id"]
+        if (
+            slot not in policy.expected
+            or row["outcome"] not in get_args(Outcome.__value__)
+            or slot in batch.junit
+        ):
+            raise ValueError("Invalid stored test outcome")
+        batch.junit[slot] = row["outcome"]
+    return batch
+
+
+def _merge(db: sqlite3.Connection, scope: int, rid: int, batch: Batch, policy: Policy) -> bool:
     """Add missing slots only. A changed event is a conflict, never an update."""
-    stored = {
-        (row["ingress"], row["case_id"]): Event.model_validate_json(row["body"])
-        for row in db.execute("SELECT * FROM events WHERE release_id=?", (rid,))
-    }
-    outcomes = {
-        (row["ingress"], row["case_id"]): row["outcome"]
-        for row in db.execute("SELECT * FROM junit WHERE release_id=?", (rid,))
-    }
+    previous = stored_batch(db, scope, rid, batch.release, policy)
+    stored, outcomes = previous.events, previous.junit
     before = db.total_changes
     for slot, event in batch.events.items():
         if slot not in stored:
@@ -278,7 +306,7 @@ def _import(
             transport["web"]["public_tls"] = "passed" if value else "violation"
     head = _latest(db, scope)
     historical = head is not None and release.sequence < head["sequence"]
-    changed = _merge(db, scope, rid, batch)
+    changed = _merge(db, scope, rid, batch, policy)
     if snapshot and not changed:
         if (
             samples == previous_samples

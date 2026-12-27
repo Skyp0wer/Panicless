@@ -16,5 +16,5 @@ USER 10001:10001
 RUN /opt/chutney/chutney --help >/dev/null
 
 FROM transport AS isolated
-COPY onion_client.py /shop/
+COPY --chmod=0644 onion_client.py /shop/
 CMD ["python", "-c", "from onion_client import main; raise SystemExit(main())"]

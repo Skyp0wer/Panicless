@@ -29,6 +29,16 @@ class Policy:
 def load_policy(project: Path, package: Path) -> Policy:
     config = Project.model_validate(unique_json(read_input(project, CONFIG_LIMIT)))
     rules = Package.model_validate(unique_json(read_input(package, CONFIG_LIMIT)))
+    expected = expected_cases(config, rules)
+    controls = (
+        Controls.load(project.with_name("policy.json"), config.policy_id, config.profiles)
+        if config.policy_id
+        else None
+    )
+    return Policy(config, rules, expected, controls)
+
+
+def expected_cases(config: Project, rules: Package) -> dict[Slot, Case]:
     requirement = rules.requirements[0]
     cases = requirement.cases
     case_ids = {case.id for case in cases}
@@ -40,13 +50,24 @@ def load_policy(project: Path, package: Path) -> Policy:
         or len(set(config.tests.values())) != len(cases)
     ):
         raise ValueError("Несовместимый пакет или неполная привязка тестов")
-    expected = {(profile, case.id): case for profile in config.profiles for case in cases}
-    controls = (
-        Controls.load(project.with_name("policy.json"), config.policy_id, config.profiles)
-        if config.policy_id
-        else None
+    return {(profile, case.id): case for profile in config.profiles for case in cases}
+
+
+def event_matches(event: Event, policy: Policy, release: Release) -> bool:
+    data = event.data
+    project = policy.project
+    return (
+        event.source == project.source
+        and data.project == release.project
+        and data.environment == release.environment
+        and data.deployment == release.deployment
+        and data.build == release.build
+        and data.package == project.package
+        and data.binding_revision == project.binding_revision
+        and data.requirement == project.requirement
+        and (data.ingress, data.case) in policy.expected
+        and data.test_id == project.tests[data.case]
     )
-    return Policy(config, rules, expected, controls)
 
 
 def _evaluate(expected: Decision, observation: Observation | None, junit: Outcome | None) -> Result:
@@ -139,18 +160,7 @@ def read_batch(directory: Path, policy: Policy) -> Batch:
         event = Event.model_validate_json(line)
         data = event.data
         slot = data.ingress, data.case
-        if (
-            event.source != project.source
-            or data.project != release.project
-            or data.environment != release.environment
-            or data.deployment != release.deployment
-            or data.build != release.build
-            or data.package != project.package
-            or data.binding_revision != project.binding_revision
-            or data.requirement != project.requirement
-            or slot not in policy.expected
-            or data.test_id != project.tests[data.case]
-        ):
+        if not event_matches(event, policy, release):
             raise ValueError(f"Событие вне области проверки, строка {line_num}")
 
         key = data.ingress, event.id

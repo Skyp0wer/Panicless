@@ -11,5 +11,6 @@ RUN mkdir -p /state /run/panicless && chown 10001:101 /state /run/panicless \
 COPY panicless/inputs.py panicless/models.py panicless/page.py ./panicless/
 COPY panicless/stream/ ./panicless/stream/
 COPY examples/myshop/live/traffic/service.py ./service.py
+RUN chmod -R a+rX /app
 USER 10001:101
 CMD ["python", "-B", "service.py"]

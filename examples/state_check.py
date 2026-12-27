@@ -6,6 +6,7 @@ import sys
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -13,9 +14,46 @@ if __name__ == "__main__":
 from installer_check import command, request, require, services
 from rollout_check import reference
 
+from panicless.stack import profiles, watch
+from panicless.stack.engine import Engine, receipt
 from panicless.stack.rollout import latest, storage
 from panicless.stack.settings import Site
 from panicless.workspace import database
+
+
+def assert_stopped(site):
+    """Check actual Compose state in addition to the CLI result."""
+    for target in ("observe", "learn"):
+        result = command(site.path.parent, "mode", target, expected=2)
+        require("остановлена" in result["error"], "Stopped mode change was not refused")
+    with site.lock():
+        engine = Engine(site)
+        engine.connect()
+        require(not watch.wanted(site), "Unexpected requested start")
+        require(not engine.invoke(receipt(site), "ps", "--quiet"), "Unexpected running service")
+
+
+def interrupt_restore(site):
+    """Stop after the first real profile write, before starting either observer."""
+    written = []
+    original = profiles.transfer
+
+    def stop_after_write(engine, active, ingress, *, data):
+        require(original(engine, active, ingress, data=data) == data, "Profile not written")
+        written.append(ingress)
+        raise KeyboardInterrupt
+
+    with site.lock():
+        engine = Engine(site)
+        engine.connect()
+        try:
+            with patch.object(profiles, "transfer", stop_after_write):
+                profiles.hydrate(engine, receipt(site))
+        except KeyboardInterrupt:
+            require(len(written) == 1, "Interrupted outside first write")
+        else:
+            raise ValueError("Did not reach first profile transfer")
+        require((site.data / "restore-pending.json").is_file(), "Missing interrupted restore")
 
 
 def run(root):
@@ -66,6 +104,7 @@ def run(root):
         recover(vault, "0" * 64, expected=2)
         require(not other.exists(), "Untrusted restore created a site")
         command(source, "down")
+        assert_stopped(real)
         start = time.monotonic()
         require(recover(vault)["running"] is False, "Restore started unreviewed traffic")
         clone = Site(other / "panicless.json")
@@ -80,8 +119,21 @@ def run(root):
             "Restore was not stopped",
         )
         try:
+            assert_stopped(clone)
+            interrupt_restore(clone)
+            assert_stopped(clone)
+            stalled = command(other, "watch", "--once", "--repair", expected=2)
+            require(
+                not stalled["repaired"] and "stopped" in stalled["active"]["service"],
+                "Repair started a partially restored site",
+            )
+            resume = time.monotonic()
             restored = services(command(other, "up", "--offline"))
             elapsed = round(time.monotonic() - start, 2)
+            resumed = round(time.monotonic() - resume, 2)
+            require(not (clone.data / "restore-pending.json").exists(), "Still pending")
+            require((clone.data / "profiles-restored.json").is_file(), "Missing handoff")
+            services(command(other, "doctor"))
             require({k: r["groups"] for k, r in restored.items()} == groups, "Lost trained data")
             require(
                 restored["onion"]["mode"] == "learn" and restored["web"]["mode"] == "protect",
@@ -108,6 +160,10 @@ def run(root):
                 corrupt_rejected=True,
                 checksum_rejected=True,
                 stopped_until_up=True,
+                mode_while_stopped_rejected=True,
+                interrupted_after_first_profile=True,
+                resumed_offline_seconds=resumed,
+                doctor_confirmed=True,
                 replay_safe=True,
                 queue_recovered=True,
                 original_preserved=True,

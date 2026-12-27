@@ -3,6 +3,8 @@
 import os
 import stat
 from argparse import Namespace
+from base64 import urlsafe_b64encode
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
@@ -25,6 +27,7 @@ def wheel(
     name="panicless-release-core",
     command="panicless.__main__:main",
     external=0,
+    bad_record=None,
 ):
     prefix = f"panicless_release_core-{version}.dist-info/"
     buf = BytesIO()
@@ -36,12 +39,36 @@ def wheel(
         )
         archive.writestr(prefix + "entry_points.txt", f"[console_scripts]\npanicless = {command}\n")
         archive.writestr(prefix + "WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
-        archive.writestr(prefix + "RECORD", "panicless/__main__.py,,\n")
         archive.writestr("panicless/__main__.py", "def main(): return 0\n")
         if extra:
             info = ZipInfo(extra)
             info.external_attr = external
             archive.writestr(info, "data")
+        rows = []
+        for path in archive.namelist():
+            raw = archive.read(path)
+            digest = urlsafe_b64encode(sha256(raw).digest()).rstrip(b"=").decode()
+            rows.append(f"{path},sha256={digest},{len(raw)}")
+        rows.append(prefix + "RECORD,,")
+        if bad_record == "size":
+            rows[0] = rows[0].rsplit(",", 1)[0] + ",0"
+        elif bad_record == "digest":
+            rows[0] = rows[0].replace("sha256=", "sha256=x")
+        elif bad_record == "omitted":
+            rows.pop(0)
+        elif bad_record == "self":
+            rows.pop()
+        elif bad_record == "duplicate":
+            rows.append(rows[1])
+        elif bad_record == "extra":
+            rows.append("other.py,,")
+        elif bad_record == "fields":
+            rows[0] += ",extra"
+        elif bad_record == "empty":
+            rows[0] = rows[0].split(",")[0] + ",,"
+        elif bad_record == "invalid_csv":
+            rows[0] = '"' + rows[0]
+        archive.writestr(prefix + "RECORD", "\n".join(rows) + "\n")
     target = tmp / f"panicless_release_core-{version}-py3-none-any.whl"
     target.write_bytes(buf.getvalue())
     return target
@@ -218,13 +245,14 @@ def test_switch_interruption_old_or_complete_current(tmp_path, monkeypatch, fail
         assert not list(root.glob("switch-*"))
 
 
-def test_installed_dependencies_bound_to_receipt(tmp_path):
+def test_installed_dependencies_bound_to_receipt(tmp_path, monkeypatch):
     path = wheel(tmp_path)
     env = tmp_path / "env"
     site = env / "lib/python3.12/site-packages"
     (env / "bin").mkdir(parents=True)
-    (env / "bin/panicless").write_text("launcher")
-    (env / "bin/panicless").chmod(0o700)
+    launcher = env / "bin/panicless"
+    launcher.write_text("launcher")
+    launcher.chmod(0o600)
     (env / "pyvenv.cfg").write_text("example")
     with ZipFile(path) as archive:
         for name in archive.namelist():
@@ -235,6 +263,22 @@ def test_installed_dependencies_bound_to_receipt(tmp_path):
     def inventory():
         return runtime.inventory(env, path.read_bytes())
 
+    with pytest.raises(ValueError, match="Missing console launcher"):
+        inventory()
+    launcher.chmod(0o700)
+    if not os.access(launcher, os.X_OK):
+        # A noexec tmpfs correctly forbids this synthetic launcher. Exercise that
+        # rejection, then model just its access bit for the file-inventory assertions.
+        with pytest.raises(ValueError, match="Missing console launcher"):
+            inventory()
+        access = os.access
+
+        def executable(file, mode, **kwargs):
+            if file == launcher and mode == os.X_OK:
+                return True
+            return access(file, mode, **kwargs)
+
+        monkeypatch.setattr(os, "access", executable)
     before = inventory()
     (site / "dependency.py").write_text("new")
     assert inventory() != before
@@ -245,3 +289,14 @@ def test_installed_dependencies_bound_to_receipt(tmp_path):
     (site / "panicless/__main__.py").write_bytes(b"changed")
     with pytest.raises(ValueError):
         inventory()
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["size", "digest", "omitted", "self", "duplicate", "extra", "fields", "empty", "invalid_csv"],
+)
+def test_wheel_file_index_matches_every_member_before_use(tmp_path, change):
+    path = wheel(tmp_path, bad_record=change)
+    with pytest.raises(SetupError):
+        distribution.write_statement(path)
+    assert not (tmp_path / "release.json").exists()

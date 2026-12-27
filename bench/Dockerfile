@@ -12,5 +12,6 @@ COPY packages/export-access/package.json packages/export-access/
 COPY examples/myshop/project.json examples/myshop/
 COPY examples/myshop/A/release.json examples/myshop/A/checks.jsonl examples/myshop/A/
 COPY bench/*.py bench/
+RUN chmod -R a+rX /app
 USER 10001:10001
 CMD ["python", "bench/reports.py"]

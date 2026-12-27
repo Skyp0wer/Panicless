@@ -126,4 +126,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from examples.myshop.live.isolated import benchmark
+
+    sys.exit(benchmark(main))

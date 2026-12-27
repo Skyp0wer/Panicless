@@ -4,6 +4,7 @@ import os
 import sqlite3
 import time
 from hashlib import sha256
+from heapq import nsmallest
 from http.client import HTTPException
 from typing import Literal
 
@@ -12,7 +13,7 @@ from pydantic import Field
 from ..inputs import CONFIG_LIMIT, present, read_input, unique_json
 from ..models import Record
 from ..stream.signals import Timestamp
-from . import revision
+from . import profiles, revision
 from .engine import Engine, activate, receipt
 from .health import report
 from .jobs import KEY
@@ -49,7 +50,7 @@ MESSAGES = {
     "unavailable": "Не удалось проверить сервис",
     "pending": "Ожидают результаты выпуска",
     "rejected": "Запись очереди отклонена",
-    "stopped": "Установка остановлена владельцем",
+    "stopped": "Автоматический запуск отключён",
 }
 
 
@@ -108,8 +109,14 @@ def store_switch(site: Site, enabled: bool):
 
 
 def wanted(site: Site):
+    if profiles.awaiting_hydration(site):
+        return False
     file = site.data / "desired.json"
-    return not present(file) or unique_json(read_input(file)) == {"running": True}
+    if not present(file):
+        # Older installations had no switch. A restored site always has one.
+        return not present(site.data / "profiles-restored.json")
+    data = unique_json(read_input(file))
+    return isinstance(data, dict) and set(data) == {"running"} and data["running"] is True
 
 
 def rejected(site):
@@ -173,7 +180,6 @@ def evaluate(health, head, deployment):
 def tick(site: Site, *, interval=30, repair=False):
     book = read_book(site)
     pending = private_dir(site.data / "pending")
-    queue = sorted(pending.iterdir())
     flags = {"service": []}
     finished = 0
     repaired = False
@@ -197,7 +203,10 @@ def tick(site: Site, *, interval=30, repair=False):
                 repaired = True
                 health = report(engine, active)
             if health["ok"]:
-                for path in queue[:8]:
+                with os.scandir(pending) as entries:
+                    queue = nsmallest(8, (e.name for e in entries))
+                for name in queue:
+                    path = pending / name
                     try:
                         apply(engine, active, path)
                         finished += 1
@@ -214,10 +223,13 @@ def tick(site: Site, *, interval=30, repair=False):
             flags = evaluate(health, current, active)
     except (OSError, ValueError, SetupError, HTTPException, sqlite3.Error):
         flags["service"].append("unavailable")
-    remaining = sum(1 for _ in pending.iterdir())
+    with os.scandir(pending) as entries:
+        remaining = sum(1 for _ in entries)
+    with os.scandir(private_dir(site.data / "rejected")) as entries:
+        has_rejected = next(entries, None) is not None
     if remaining:
         flags["service"].append("pending")
-    if queued_error or rejected(site):
+    if queued_error or has_rejected:
         flags["service"].append("rejected")
     changes = book.update(flags, int(time.time()), interval)
     save_file(site.data / "service.json", encode(book.model_dump()))

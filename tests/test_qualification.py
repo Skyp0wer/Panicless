@@ -10,6 +10,7 @@ import pytest
 from test_myshop_live import result
 from test_traffic import benchmark_samples
 
+from examples import maintenance_check as maintenance
 from examples import packages_check as packages
 from examples import qualification as gate
 from examples import validation
@@ -372,3 +373,146 @@ def test_source_metadata_identifies_the_project_and_license(tmp_path, change):
     else:
         with pytest.raises(ValueError):
             packages.source(target, tree)
+
+
+def test_m10_requires_installed_update_and_interrupted_restore(tmp_path):
+    ev = SimpleNamespace(root=tmp_path, cases=lambda *args: None, artifacts=None)
+    with pytest.raises(gate.Pending):
+        gate.controlled(ev, "M10")
+    ev.artifacts = (tmp_path / "source", tmp_path / "wheel", tmp_path / "previous")
+    with pytest.raises(gate.Pending):
+        gate.controlled(ev, "M10")
+
+
+@pytest.fixture
+def maintained(tmp_path, monkeypatch):
+    package = dict(
+        version=packages.VERSION,
+        source_sha256="a" * 64,
+        archive_sha256="b" * 64,
+        wheel_sha256="c" * 64,
+        installed=False,
+    )
+    old = SimpleNamespace(version="0.1.1rc1", sha256="d" * 64)
+
+    def verify(*args, installed=False):
+        if installed:
+            return dict(package, installed=True, installation_sha256="e" * 64)
+        return package
+
+    monkeypatch.setattr(maintenance.packages_check, "verify", verify)
+    monkeypatch.setattr(maintenance, "statement", lambda _: old)
+    monkeypatch.setattr(gate, "statement", lambda _: old)
+    outputs = maintenance.outcomes(old.version, package["version"])
+    for name, keys in maintenance.TRIALS.items():
+        outputs[name].update(dict.fromkeys(keys, 1.25))
+    calls = []
+
+    def trial(name, *args):
+        calls.append(name)
+        return outputs[name]
+
+    monkeypatch.setattr(maintenance, "trial", trial)
+    files = (tmp_path / "archive", tmp_path / "wheel", tmp_path / "previous")
+    data = maintenance.run(*files)
+    assert calls == ["upgrade", "refresh", "state"]
+    ev = SimpleNamespace(
+        root=tmp_path,
+        cases=lambda *args: None,
+        artifacts=files,
+        info={"source_sha256": package["source_sha256"]},
+        json=Reader(tmp_path).json,
+    )
+    return data, ev
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "different_package",
+        "previous",
+        "wheel",
+        "source",
+        "archive",
+        "incomplete",
+        "timing",
+        "bool",
+        "version",
+        "events",
+        "replay",
+        "profile",
+        "switch",
+        "session",
+        "open_alert",
+        "warmup_only",
+        "digest",
+        "did_not_interrupt",
+        "extra",
+        "trial",
+        "valid",
+    ],
+)
+def test_m10_reconciles_every_step(maintained, change):
+    data, ev = maintained
+    if change in ("wheel", "source", "archive"):
+        data["package"][change + "_sha256"] = "0" * 64
+    elif change == "previous":
+        data["previous_sha256"] = "0" * 64
+    elif change == "different_package":
+        ev.info["source_sha256"] = "0" * 64
+    elif change == "incomplete":
+        data["refresh"]["cycle"].pop()
+    elif change == "timing":
+        data["state"]["resumed_offline_seconds"] = -1
+    elif change == "bool":
+        data["upgrade"]["trusted_key_pinned"] = 1
+    elif change == "version":
+        data["upgrade"]["versions"][2] = packages.VERSION
+    elif change == "events":
+        data["state"]["active_groups"]["web"] = 5
+    elif change == "replay":
+        data["state"]["queue_recovered"] = False
+    elif change == "profile":
+        data["state"]["onion"] = "protect"
+    elif change == "switch":
+        data["refresh"]["different_observer"] = False
+    elif change == "session":
+        data["refresh"]["preserved_session"] = False
+    elif change == "open_alert":
+        data["refresh"]["open_alert_preserved"] = False
+    elif change == "warmup_only":
+        data["refresh"]["groups"] = 2
+    elif change == "digest":
+        data["package"]["installation_sha256"] = "missing"
+    elif change == "did_not_interrupt":
+        data["state"]["interrupted_after_first_profile"] = False
+    elif change == "extra":
+        data["upgrade"]["log"] = "ignored?"
+    elif change == "trial":
+        del data["upgrade"]
+    (ev.root / "maintenance.json").write_bytes(encode(data))
+    if change == "valid":
+        actual = gate.controlled(ev, "M10")
+        assert actual["resumed_after_interruption"] and actual["restored_groups"] == {
+            "web": 6,
+            "onion": 2,
+        }
+    else:
+        with pytest.raises((ValueError, KeyError)):
+            gate.controlled(ev, "M10")
+
+
+def test_maintenance_publishes_only_after_all_trials(tmp_path, monkeypatch):
+    destination = tmp_path / "proof.json"
+    args = ["--archive", "a", "--wheel", "b", "--previous", "c", "--out", str(destination)]
+
+    def fail(*args):
+        raise ValueError("trial failed")
+
+    monkeypatch.setattr(maintenance, "run", fail)
+    assert maintenance.main(args) == 2 and not destination.exists()
+    monkeypatch.setattr(maintenance, "run", lambda *args: {"ok": True})
+    assert maintenance.main(args) == 0 and json.loads(destination.read_bytes()) == {"ok": True}
+    initial = destination.read_bytes()
+    monkeypatch.setattr(maintenance, "run", lambda *args: pytest.fail("Already exists"))
+    assert maintenance.main(args) == 2 and destination.read_bytes() == initial

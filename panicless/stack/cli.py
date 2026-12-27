@@ -243,7 +243,12 @@ def execute(args):
             return dict(ok=True, kind=action, project=site.config.project, purged=False)
         if running is None and action != "up":
             raise SetupError("Для этой установки нет запуска. Выполните panicless up.")
-        engine.connect()
+        if action in ("mode", "deploy") and not watch.wanted(site):
+            raise SetupError("Установка остановлена. Выполните up.")
+        stopping = action == "down" or (
+            action == "refresh" and args.recover and not watch.wanted(site)
+        )
+        engine.connect(allow_legacy=stopping)
         if action == "refresh":
             return revision.run(
                 engine,
@@ -254,8 +259,6 @@ def execute(args):
                 recover=args.recover,
             )
         if action == "deploy":
-            if not watch.wanted(site):
-                raise SetupError("Установка остановлена. Выполните up.")
             pending = jobs.enqueue(site, value)
             try:
                 return rollout.apply(engine, running, pending)
@@ -265,8 +268,10 @@ def execute(args):
                 raise
         if action == "down":
             watch.store_switch(site, False)
-            engine.invoke(running, "down", *(["--volumes"] if args.purge else []), timeout=100)
+            engine.invoke(running, "down", timeout=100)
+            engine.confirm_down(running)
             if args.purge:
+                engine.invoke(running, "down", "--volumes", timeout=100)
                 engine.purge_profiles()
             return dict(ok=True, kind=action, project=site.config.project, purged=args.purge)
         if action == "mode":

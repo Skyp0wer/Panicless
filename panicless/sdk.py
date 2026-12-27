@@ -11,6 +11,15 @@ from collections.abc import Callable
 from contextlib import suppress
 from secrets import token_hex
 
+MAX_LINE = 512  # Same limit as the collector, excluding the optional LF.
+
+
+def _event_fields(pairs):
+    if len(pairs) != 4:
+        raise ValueError("Expected four SDK fields")
+    return dict(pairs)  # The exact set of four unique names is checked below.
+
+
 # Slots are stable on disk to keep old traffic profiles readable.
 SLOTS = {
     "home": "home",
@@ -103,7 +112,13 @@ def envelope(
         re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}", t) for t in tags
     ):
         raise ValueError("Invalid deployment labels")
-    value = json.loads(event)
+    if not isinstance(event, (str, bytes, bytearray)) or len(event) > MAX_LINE + 1:
+        raise ValueError("Expected one bounded SDK event")
+    text = event if isinstance(event, str) else event.decode("utf-8")
+    line = text.removesuffix("\n")
+    if len(line.encode("utf-8")) > MAX_LINE or "\n" in line:
+        raise ValueError("Expected one bounded SDK event")
+    value = json.loads(line, object_pairs_hook=_event_fields)
     if (
         not isinstance(value, dict)
         or set(value) != {"action", "status", "upstream", "elapsed_ms"}

@@ -38,9 +38,13 @@ def asset(name: str) -> bytes:
 
 
 def shop() -> Context:
-    recipe = asset("Dockerfile").replace(
-        b"COPY control.py shop.py check_shop.py run_lab.py ./", b"COPY shop.py ./"
-    )
+    # The installed app only needs the public shop. Lab-only modules and their
+    # context preparation must not force a restart of a running in-memory shop.
+    base, marker, lab = asset("Dockerfile").partition(b"COPY control.py ")
+    _, user, runtime = lab.partition(b"USER 10001:10001")
+    if not marker or not user:
+        raise SetupError("Проверьте шаблон сборки учебного магазина.")
+    recipe = base + b"COPY shop.py ./\nCOPY public/ public/\n" + user + runtime
     return {
         "Dockerfile": recipe,
         "shop.py": asset("shop.py"),

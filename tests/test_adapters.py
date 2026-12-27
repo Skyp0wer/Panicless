@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
@@ -201,3 +202,77 @@ def test_existing_nginx_can_only_point_to_this_entrance():
     assert ":8080;" in nginx(engine, running, "web", shared=True)["nginx"]
     with pytest.raises(SetupError):
         nginx(engine, running, "onion")
+
+
+LABELS = {
+    "project": "myshop",
+    "environment": "qa",
+    "deployment": "c.5",
+    "build": "b-1",
+    "ingress": "onion",
+}
+VALID = '{"action":"catalog","status":200,"upstream":true,"elapsed_ms":7}'
+AMBIGUOUS = [
+    VALID.replace("{", '{"status":503,'),
+    VALID.replace("{", '{"stat\\u0075s":504,'),
+    VALID.replace("7}", '7,"action":"login"}'),
+    VALID.replace("7}", "7e0}"),
+    VALID.replace("200", "200.0"),
+    VALID.replace("7}", "7.0000000000000001}"),
+    VALID.replace("catalog", "pulse"),
+    VALID.replace("true", "1"),
+    VALID.replace("true", "false"),
+    VALID.replace("200", "null"),
+    VALID.replace("200", "NaN"),
+    VALID.ljust(513),
+    VALID + "\n" + VALID,
+    VALID.replace("{", "{\n"),
+    VALID + "\n\n",
+    "null",
+    "[]",
+]
+ACCEPTED = [
+    VALID,
+    VALID.ljust(512) + "\n",
+    '{"upstream":true, "elapsed_ms":7, "status":200, "action":"catalog"}',
+    VALID.replace("status", "stat\\u0075s"),
+]
+
+
+@pytest.mark.parametrize("event", AMBIGUOUS)
+def test_sdk_envelope_uses_bounded_unambiguous_json(event):
+    with pytest.raises(ValueError):
+        sdk.envelope(**LABELS, event=event.encode())
+
+
+def test_accepted_envelopes_match_both_standalone_adapters(tmp_path):
+    if not (node := shutil.which("node")):
+        pytest.skip("Node.js is needed for SDK checks")
+    write_sdk("node", tmp_path / "adapter.mjs")
+    write_sdk("python", tmp_path / "adapter.py")
+    raw = [*ACCEPTED, *AMBIGUOUS]
+    test = """
+import {envelope} from './adapter.mjs';
+import {readFileSync} from 'node:fs';
+const [labels, rows] = JSON.parse(readFileSync(0,'utf-8'));
+console.log(JSON.stringify(rows.map(line=>{
+    try {return JSON.parse(envelope(labels,line))} catch {return null}
+})));
+"""
+    py = """
+import json,sys
+from adapter import envelope
+labels,rows=json.load(sys.stdin)
+def check(line):
+    try:
+        return json.loads(envelope(**labels,event=line.encode()))
+    except ValueError:
+        return None
+print(json.dumps([check(line) for line in rows]))
+"""
+    expected = [dict(**LABELS, event=json.loads(VALID))] * len(ACCEPTED) + [None] * len(AMBIGUOUS)
+    for cmd in ([node, "--input-type=module", "-e", test], [sys.executable, "-S", "-c", py]):
+        result = subprocess.check_output(
+            cmd, cwd=tmp_path, timeout=10, input=json.dumps([LABELS, raw]).encode()
+        )
+        assert json.loads(result) == expected

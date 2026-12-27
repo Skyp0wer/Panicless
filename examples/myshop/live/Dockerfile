@@ -5,5 +5,6 @@ COPY requirements.txt .
 RUN python -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: --require-hashes -r requirements.txt
 COPY control.py shop.py check_shop.py run_lab.py ./
 COPY public/ public/
+RUN chmod -R a+rX /shop
 USER 10001:10001
 CMD ["python", "-m", "uvicorn", "shop:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]

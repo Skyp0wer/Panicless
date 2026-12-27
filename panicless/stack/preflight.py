@@ -28,24 +28,25 @@ def inspect(path: Path | None, *, offline=False):
         site = Site(temp)
         with site.lock():
             engine = Engine(site)
-            server, compose = map(engine.version, engine.connect())
+            server, compose = map(engine.version, engine.connect(allow_legacy=True))
             engine.check_network()
             missing = [
                 name
                 for name, context in contexts(site.config).items()
                 if not engine.cached(name, context)[1]
             ]
+    supported = Engine.local_ports(server)
     return dict(
         kind="preflight",
-        ok=not (offline and missing),
+        ok=supported and not (offline and missing),
         source="settings" if path is not None else "demo",
         ingress=list(site.config.listeners),
         docker=server,
         compose=compose,
-        upgrade_docker=int(server.split(".")[0]) < 28,
+        upgrade_docker=not supported,
         offline=offline,
         missing=missing,
-        offline_ready=not missing,
+        offline_ready=supported and not missing,
         protection_checked=False,
     )
 
@@ -57,6 +58,7 @@ def display(result):
         print(
             "Обновите Docker до 28+ перед запуском. Старые версии не гарантируют изоляцию портов."
         )
+        return
     if result["missing"]:
         images = {"gateway": "прокси", "observer": "наблюдатель", "app": "магазин"}
         print("Потребуется сборка · " + ", ".join(images[x] for x in result["missing"]))

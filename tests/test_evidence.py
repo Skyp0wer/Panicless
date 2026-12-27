@@ -144,3 +144,12 @@ def test_one_attempt_per_profile(shop, rows, field, value):
     rows[0]["data"][field] = value
     write_events(shop, rows)
     assert compare(shop)["violations"] == 1
+
+
+@pytest.mark.parametrize("token", ["NaN", "-Infinity", "Infinity", "1e309", "-1e88888"])
+def test_all_evidence_must_be_finite(token):
+    from panicless.inputs import unique_json
+
+    with pytest.raises(ValueError):
+        unique_json('{"outer":[{"value":' + token + "}]}")
+    assert unique_json('{"outer":[{"value":1.5e3}]}') == {"outer": [{"value": 1500.0}]}

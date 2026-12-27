@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from panicless.controls import gate
 
+from . import isolated
 from .defense.runner import run_defense
 from .gateway import HERE, compose, measure_controls
 from .private_lab import run_private_lab
@@ -40,7 +41,12 @@ def probe(build, ingress):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Проверка локального MyShop")
+    parser = argparse.ArgumentParser(description="Проверка локального MyShop", allow_abbrev=False)
+    parser.add_argument(
+        "--isolated",
+        action="store_true",
+        help="Создать отдельный стенд на свободных портах и убрать после проверки",
+    )
     parser.add_argument(
         "mode",
         choices=[
@@ -54,10 +60,13 @@ def main():
             "traffic-onion",
         ],
     )
-    mode = parser.parse_args().mode
+    options = parser.parse_args()
+    mode = options.mode
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     base = ROOT / "reports" / "myshop" / run_id
-    return run(mode, base)
+    if not options.isolated:
+        return run(mode, base)
+    return isolated.execute(lambda: run(mode, base), tor=mode in {"onion", "both", "traffic-onion"})
 
 
 def run(mode: str, base: Path) -> int:
