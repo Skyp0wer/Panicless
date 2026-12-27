@@ -1,0 +1,75 @@
+[project]
+name = "panicless-release-core"
+version = "0.1.1rc1"
+description = "Local release evidence, traffic learning and protection reports for web and onion"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Skyp0wer"}]
+requires-python = ">=3.12"
+dependencies = [
+    "defusedxml>=0.7.1,<1",
+    "pydantic>=2.12,<3",
+]
+
+[project.urls]
+Repository = "https://github.com/Skyp0wer/Panicless"
+Issues = "https://github.com/Skyp0wer/Panicless/issues"
+
+[project.scripts]
+panicless = "panicless.__main__:main"
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["panicless"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"bench/requirements.txt" = "panicless/data/requirements.txt"
+"examples/integrations/node/panicless.mjs" = "panicless/data/sdk/panicless.mjs"
+"examples/myshop/project.json" = "panicless/data/myshop/project.json"
+"examples/myshop/A/release.json" = "panicless/data/myshop/A/release.json"
+"examples/myshop/A/checks.jsonl" = "panicless/data/myshop/A/checks.jsonl"
+"examples/myshop/B/release.json" = "panicless/data/myshop/B/release.json"
+"examples/myshop/B/checks.jsonl" = "panicless/data/myshop/B/checks.jsonl"
+"examples/myshop/C/release.json" = "panicless/data/myshop/C/release.json"
+"examples/myshop/C/checks.jsonl" = "panicless/data/myshop/C/checks.jsonl"
+"examples/myshop/C-late/release.json" = "panicless/data/myshop/C-late/release.json"
+"examples/myshop/C-late/checks.jsonl" = "panicless/data/myshop/C-late/checks.jsonl"
+"packages/shop-safety/package.json" = "panicless/data/shop-safety/package.json"
+"packages/export-access/package.json" = "panicless/data/export-access/package.json"
+"examples/myshop/live/requirements.txt" = "panicless/data/gateway/requirements.txt"
+"examples/myshop/live/shop.py" = "panicless/data/gateway/shop.py"
+"examples/myshop/live/Dockerfile" = "panicless/data/gateway/Dockerfile"
+"examples/myshop/live/traffic/service.py" = "panicless/data/gateway/traffic/service.py"
+"examples/myshop/live/traffic/Dockerfile" = "panicless/data/gateway/traffic/Dockerfile"
+"examples/myshop/live/waf/Dockerfile" = "panicless/data/gateway/waf/Dockerfile"
+"examples/myshop/live/waf/cors.conf.template" = "panicless/data/gateway/waf/cors.conf.template"
+"examples/myshop/live/waf/export.js" = "panicless/data/gateway/waf/export.js"
+"examples/myshop/live/public/index.html" = "panicless/data/gateway/public/index.html"
+"examples/myshop/live/public/simple.css" = "panicless/data/gateway/public/simple.css"
+"examples/myshop/live/public/simple.LICENSE.txt" = "panicless/data/gateway/public/simple.LICENSE.txt"
+"examples/myshop/live/public/shop.css" = "panicless/data/gateway/public/shop.css"
+"examples/myshop/live/public/shop.js" = "panicless/data/gateway/public/shop.js"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/README.md", "/LICENSE", "/SECURITY.md", "/CONTRIBUTING.md", "/pyproject.toml", "/uv.lock", "/.python-version", "/.gitignore",
+  "/panicless", "/packages", "/examples", "/tests", "/bench", "/docs",
+]
+exclude = ["**/.env*", "**/__pycache__", "**/*.pyc", "**/*.sqlite3", "**/sessions"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.14,<1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

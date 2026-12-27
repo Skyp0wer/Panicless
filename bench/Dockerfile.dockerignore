@@ -1,0 +1,11 @@
+**
+!panicless/*.py
+!panicless/stream/*.py
+!panicless/stack/*.py
+!packages/shop-safety/package.json
+!packages/export-access/package.json
+!examples/myshop/project.json
+!examples/myshop/A/release.json
+!examples/myshop/A/checks.jsonl
+!bench/*.py
+!bench/requirements.txt

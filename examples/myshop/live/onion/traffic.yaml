@@ -1,0 +1,31 @@
+# Opt-in overlay for the disposable Chutney network. Never reuse the web volumes.
+services:
+  observer:
+    extends:
+      file: ../traffic/observer.yaml
+      service: observer
+    network_mode: service:waf
+    environment:
+      MYSHOP_INGRESS: onion
+  waf:
+    # Only the network namespace that owns the datagram receiver.
+    sysctls:
+      net.unix.max_dgram_qlen: 512
+    volumes:
+      - ../traffic/traffic.conf.template:/etc/nginx/templates/conf.d/traffic.conf.template:ro
+      - type: volume
+        source: signals
+        target: /run/panicless
+        read_only: true
+        volume:
+          nocopy: true
+  transport:
+    environment:
+      MYSHOP_STREAM_TEST: "1"
+    volumes:
+      - ../traffic/safety.py:/shop/safety.py:ro
+      - ../traffic/journey.py:/shop/journey.py:ro
+      - ./stream_check.py:/shop/stream_check.py:ro
+volumes:
+  profile: {}
+  signals: {}

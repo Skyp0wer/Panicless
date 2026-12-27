@@ -1,0 +1,203 @@
+"""Public MyShop commands and the boundary between the two Docker environments."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from examples.myshop.live import __main__ as live
+from examples.myshop.live.defense.lab import running_image
+from examples.myshop.live.traffic import runner
+from panicless.stream.model import SCOPE, State
+from panicless.stream.monitor import Monitor, Snapshot
+from panicless.stream.report import dashboard
+
+GOOD = b"<190>Dec 26 13:02:09 myshop: v1|catalog|200|1|0.019"
+PULSE = GOOD.replace(b"catalog", b"pulse")
+
+
+def test_minute_activity_counts_app_and_edge_separately_and_expires():
+    m = Monitor(State(scope=SCOPE), 100)
+    for i, frame in enumerate(
+        (
+            GOOD,
+            GOOD.replace(b"catalog|200", b"export|403"),
+            GOOD.replace(b"200|1", b"403|0"),
+            PULSE,
+            GOOD.replace(b"200|1", b"503|0"),
+        )
+    ):
+        m.receive(frame, 100 + i * 5)
+    m.receive(PULSE, 142)
+    s = m.snapshot(159)
+    assert s.total == s.minute == s.partial == 4
+    assert s.recent.buckets == [1, 1, 1, 0, 1] + [0] * 7
+    assert s.recent.actions == {"catalog": 3, "export": 1}
+    assert (s.recent.edge, s.recent.rejected, s.recent.failed) == (1, 1, 1)
+    assert "Ошибки 5xx 1" in dashboard(s)
+    assert Snapshot.model_validate_json(s.model_dump_json()) == s
+    assert m.snapshot(160).minute == 3
+    assert m.snapshot(180).minute == 0
+    assert m.snapshot(180).total == 4
+
+
+def test_bad_recent_sums_are_rejected():
+    m = Monitor(State(scope=SCOPE), 10)
+    m.receive(GOOD, 11)
+    doc = m.snapshot(12).model_dump()
+    for name, value in (("actions", {"home": 0}), ("buckets", [0] * 12), ("edge", 2)):
+        record = doc | {"recent": doc["recent"] | {name: value}}
+        with pytest.raises(ValueError):
+            Snapshot.model_validate(record)
+
+
+@pytest.mark.parametrize("condition", ["live", "waiting", "stale", "storage", "degraded"])
+def test_snapshot_exit_distinguishes_incomplete_data_from_an_alert(
+    tmp_path, monkeypatch, condition
+):
+    m = Monitor(State(scope=SCOPE), 0)
+    if condition != "waiting":
+        for i in range(140):
+            m.receive(GOOD if i < 100 else GOOD.replace(b"catalog", b"home"), i)
+        assert m.state.open_alert
+    if condition == "storage":
+        m.storage_ok = False
+    if condition == "degraded":
+        m.receive(PULSE.replace(b"200", b"502"), 140)
+    s = m.snapshot(190 if condition == "stale" else 140)
+    monkeypatch.setattr(runner, "read_local", lambda: s)
+    path = tmp_path / "test"
+    assert live.run("traffic", path) == (0 if condition == "live" else 2)
+    assert Snapshot.model_validate_json((path / "traffic.json").read_bytes()) == s
+    html = (path / "traffic.html").read_text()
+    assert "Приостановить" not in html and "href=" not in html
+    assert not list(path.rglob("*.sqlite3"))
+
+
+@pytest.mark.parametrize("addr", ["0.0.0.0:18766", "127.0.0.1:8080", "[::1]:18766", ""])
+def test_export_never_contacts_an_unknown_binding(monkeypatch, addr):
+    monkeypatch.setattr(runner, "compose", lambda *a: SimpleNamespace(returncode=0, stdout=addr))
+    monkeypatch.setattr(
+        runner, "HTTPConnection", lambda *a, **kw: pytest.fail("Unexpected connection")
+    )
+    with pytest.raises(ValueError):
+        runner.read_local()
+
+
+def test_stale_data_no_target_or_tracing_text_in_errors(tmp_path, monkeypatch, capsys):
+    def bad(*args):
+        raise ValueError("private-cookie-example")
+
+    monkeypatch.setattr(runner, "exercise", bad)
+    assert live.run("traffic-test", tmp_path / "test") == 2
+    raw = (tmp_path / "test" / "traffic-test.json").read_text()
+    out, err = capsys.readouterr()
+    assert "private-cookie-example" not in raw + out + err and json.loads(raw)["exit"] == 2
+    monkeypatch.setattr("sys.argv", ["myshop", "traffic-test", "--target", "other"])
+    with pytest.raises(SystemExit) as exc:
+        live.main()
+    assert exc.value.code == 2
+
+
+def test_isolated_runner_never_stops_permanent_shop_on_failure(monkeypatch):
+    commands = []
+
+    def invoke(args, **kwargs):
+        commands.append(args)
+        assert kwargs["timeout"] <= 60
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(runner.subprocess, "run", invoke)
+    with pytest.raises(ValueError), runner.isolated():
+        raise ValueError
+    start, stop = commands
+    assert start[:6] == stop[:6] and start[:3] == ["docker", "compose", "-p"]
+    assert start[3].startswith("panicless-stream-")
+    assert Path(start[5]) == runner.HERE / "compose.yaml"
+    assert start[6:] == ["up", "-d", "--no-build"]
+    assert stop[6:] == ["down", "--timeout", "3", "--volumes"]
+
+
+@pytest.mark.parametrize("ids", ["", "x" * 64, ("a" * 64 + "\n") * 2])
+def test_comparison_requires_exactly_one_running_container(ids, monkeypatch):
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected inspect")
+    )
+    with pytest.raises(ValueError):
+        running_image(lambda *a: SimpleNamespace(returncode=0, stdout=ids), "shop")
+
+
+def test_log_format_is_an_allow_list_and_rules_are_not_changed():
+    folder = runner.HERE
+    conf = (folder / "traffic.conf.template").read_text()
+    fmt = next(line for line in conf.splitlines() if line.startswith("log_format"))
+    assert fmt.endswith("'v2|$shop_action|$status|$shop_response|$request_time|$myshop_serial';")
+    assert "syslog:server=unix:/run/panicless/events.sock" in conf
+    assert "modsecurity" not in conf.lower() and "proxy_pass" not in conf
+    for name in ("$remote_addr", "$request_uri", "$http_", "$arg_", "$request_body", "$cookie_"):
+        assert name not in conf
+    lab = (folder / "compose.yaml").read_text()
+    assert "network_mode: none" in lab and "ports:" not in lab
+    real = (folder.parent / "compose.yaml").read_text()
+    assert '["127.0.0.1:18766:8090"]' in real and "docker.sock" not in real + lab
+    onion = (folder.parent / "onion/traffic.yaml").read_text()
+    for compose in (lab, real, onion):
+        assert "net.unix.max_dgram_qlen: 512" in compose and "network_mode: host" not in compose
+
+
+def benchmark_samples(observations, mode):
+    m = Monitor(State(scope=SCOPE), 100)
+    samples = [m.snapshot(100)]
+    for index in range(observations):
+        m.receive(GOOD.replace(b"v1|", b"v2|") + f"|{index + 1}".encode(), 100 + index / 100)
+    pulse = PULSE.replace(b"pulse", mode).replace(b"v1|", b"v2|")
+    m.receive(pulse + f"|{observations + 1}".encode(), 202)
+    samples.append(m.snapshot(202))
+
+    return samples
+
+
+@pytest.mark.parametrize(
+    ("observations", "mode", "code"),
+    [
+        (10200, b"pall", 0),
+        (10199, b"pall", 1),
+        (10200, b"guardon", 1),
+        (10200, b"pcsv", 1),
+        (10200, b"porders", 1),
+    ],
+)
+def test_benchmark_preserves_partial_totals_and_reports_incomplete(
+    observations, mode, code, tmp_path, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from bench import traffic
+
+    samples = benchmark_samples(observations, mode)
+
+    def command(*args, timeout):
+        assert args == ("run", "--rm", "--no-deps", "-T", "measure") and timeout == 300
+        data = {
+            "complete": True,
+            "median_p95_ms": {"B": 4.1, "C": 4.2},
+            "warmup": [{"success": 100}] * 2,
+            "runs": [{"success": 1000}] * 10,
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(data))
+
+    assert samples[0].total == 0
+    monkeypatch.setattr(traffic, "ROOT", tmp_path)
+    monkeypatch.setattr(traffic, "reference", lambda: {})
+    monkeypatch.setattr(traffic, "running_image", lambda *_: "image")
+    monkeypatch.setattr(traffic, "isolated", lambda: nullcontext(command))
+    monkeypatch.setattr(traffic, "observed", lambda _: samples.pop(0))
+    monkeypatch.setattr(traffic, "same_installation", lambda *_: None)
+    assert traffic.main() == code
+    (path,) = tmp_path.glob("reports/measurements/*/traffic.json")
+    data = json.loads(path.read_text())
+    assert data["responses"] == 10200 and data["received"] == observations
+    assert data["partial"] == observations % 20 and data["complete"] is (code == 0)
+    saved = Snapshot.model_validate_json((path.parent / "snapshot.json").read_bytes())
+    assert saved.total == observations

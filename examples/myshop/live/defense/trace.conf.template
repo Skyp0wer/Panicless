@@ -1,0 +1,4 @@
+# No directives that change filtering. Match a proxy receipt with an audit transaction.
+modsecurity_transaction_id "$request_id";
+log_format defense escape=json '{"op":"$op_id","tx":"$request_id","status":$status,"upstream":"$upstream_status","evidence":"$upstream_http_x_evidence_id"}';
+access_log /tmp/defense.trace defense;

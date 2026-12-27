@@ -1,0 +1,31 @@
+name: panicless-showcase
+services:
+  viewer:
+    image: panicless-myshop-observer:local
+    pull_policy: never
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ["127.0.0.1:18767:8090"]
+    networks: [local]
+    command: ["python", "-B", "viewer.py"]
+    logging:
+      driver: none
+    cpus: 0.25
+    mem_limit: 96m
+    pids_limit: 24
+    volumes:
+      - ./viewer.py:/app/viewer.py:ro
+      - ./site_files.py:/app/site_files.py:ro
+      - ../../reports/showcase:/site:ro
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8090/', timeout=2).close()"]
+      start_period: 2s
+      interval: 5s
+      timeout: 3s
+      retries: 3
+networks:
+  local:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

@@ -1,0 +1,76 @@
+# No routable network, host ports or shared state with the permanent installation.
+name: panicless-stream-test
+x-common: &common
+  pull_policy: never
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  cpus: 1
+  mem_limit: 384m
+  pids_limit: 64
+  tmpfs:
+    - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+  logging:
+    driver: none
+services:
+  shop:
+    # Only the network namespace that owns the datagram receiver.
+    sysctls:
+      net.unix.max_dgram_qlen: 512
+    <<: *common
+    image: panicless-myshop:local
+    read_only: true
+    network_mode: none
+    extra_hosts:
+      - "waf=127.0.0.1"
+    environment:
+      MYSHOP_BUILD: C
+      MYSHOP_INGRESS: web
+    volumes:
+      - ../check_shop.py:/shop/check_shop.py:ro
+      - ./safety.py:/shop/safety.py:ro
+      - ./journey.py:/shop/journey.py:ro
+      - ../defense/workload.py:/shop/workload.py:ro
+    command: ["python", "-m", "uvicorn", "shop:app", "--host", "127.0.0.1", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
+  measure:
+    <<: *common
+    profiles: [measure]
+    image: panicless-bench:local
+    read_only: true
+    network_mode: service:shop
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    command: ["python", "bench/pairs.py"]
+  observer:
+    extends:
+      file: ./observer.yaml
+      service: observer
+    network_mode: service:shop
+  waf:
+    <<: *common
+    image: panicless-myshop-waf:local
+    network_mode: service:shop
+    depends_on:
+      observer:
+        condition: service_started
+    healthcheck:
+      disable: true
+    environment:
+      PORT: "8080"
+      BACKEND: http://127.0.0.1:8000
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "Off"
+      MODSEC_AUDIT_LOG: /dev/null
+      NGINX_WORKER_PROCESSES: "1"
+      SERVER_NAME: localhost
+    volumes:
+      - ./traffic.conf.template:/etc/nginx/templates/conf.d/traffic.conf.template:ro
+      - type: volume
+        source: signals
+        target: /run/panicless
+        read_only: true
+        volume:
+          nocopy: true
+volumes:
+  profile: {}
+  signals: {}

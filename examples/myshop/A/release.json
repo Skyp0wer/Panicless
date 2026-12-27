@@ -1,0 +1,12 @@
+{
+  "project": "myshop",
+  "environment": "staging",
+  "deployment": "release-183",
+  "build": "build-183",
+  "sequence": 183,
+  "profiles": [
+    "web",
+    "onion"
+  ],
+  "state": "completed"
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "session_cookie": "tasks_session",
+  "routes": [
+    {"method":"POST", "path":"/session", "operation":"tasks.login", "action":"login"},
+    {"method":"GET", "path":"/projects", "operation":"tasks.projects", "action":"read"},
+    {"method":"GET", "path":"/tasks", "operation":"tasks.list", "action":"list"},
+    {"method":"POST", "path":"/tasks", "operation":"tasks.create", "action":"write",
+     "roles":{"reader":"deny","editor":"allow","owner":"allow"}},
+    {"method":"POST", "path":"/tasks/complete", "operation":"tasks.complete", "action":"write",
+     "roles":{"reader":"deny","editor":"allow","owner":"allow"}},
+    {"method":"GET", "path":"/projects/export", "operation":"tasks.export", "action":"export",
+     "roles":{"reader":"deny","editor":"deny","owner":"allow"}}
+  ]
+}

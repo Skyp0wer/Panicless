@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <title>MyShop · Заказы кофе</title>
+  <link rel="stylesheet" href="/simple.css">
+  <link rel="stylesheet" href="/shop.css">
+  <script defer src="/shop.js"></script>
+</head>
+<body>
+  <header>
+    <div><strong>MyShop</strong><small id="build">Panicless · стенд</small></div>
+  </header>
+  <main>
+    <h1>Заказы кофе</h1>
+    <p class="lead">Тестовый магазин без оплаты и доставки. Все заказы вымышлены.</p>
+    <section class="proxy" aria-label="Проверка прокси">
+      <div class="row">
+        <div><strong id="waf-name">Защита магазина</strong><small id="waf-version">Контрольный запрос</small></div>
+        <button type="button" id="waf-check" disabled>Проверить WAF</button>
+      </div>
+      <p id="waf-result" role="status" aria-live="polite"></p>
+    </section>
+    <form id="account">
+      <fieldset>
+        <legend>Демо-аккаунт</legend>
+        <div class="row">
+          <button type="submit" value="viewer" aria-pressed="false">Просмотрщик</button>
+          <button type="submit" value="manager" aria-pressed="false">Менеджер</button>
+          <button type="submit" value="" id="logout" hidden>Выйти</button>
+        </div>
+        <p id="access">Выберите роль, чтобы оформить заказ и проверить выгрузку.</p>
+      </fieldset>
+    </form>
+    <form id="purchase">
+      <h2>Новый заказ</h2>
+      <div class="row">
+        <label>Кофе в зёрнах, 250 г
+          <select id="product" required></select>
+        </label>
+        <label>Пачек
+          <input type="number" id="quantity" required min="1" max="99" value="1">
+        </label>
+        <button id="submit" disabled>Заказать</button>
+      </div>
+    </form>
+    <div class="row" id="history">
+      <h2>Заказы <small id="count"></small></h2>
+      <button id="export" disabled>Скачать CSV</button>
+    </div>
+    <p role="status" id="status">Войдите в демо-аккаунт, чтобы увидеть заказы.</p>
+    <table hidden>
+      <thead><tr><th>№</th><th>Кофе</th><th>Шт.</th><th>Сумма</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <button id="more" hidden>Показать ещё</button>
+  </main>
+  <noscript>Для работы с тестовым API включите JavaScript.</noscript>
+</body>
+</html>

@@ -1,0 +1,178 @@
+"""One causal history per owner-assigned ingress. No cross-loading or raw evidence."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from examples.myshop.live import private_lab
+from examples.myshop.live.traffic.onion import evidence
+from panicless.stream.checkpoint import restore, save
+from panicless.stream.model import ONION_SCOPE, SCOPE, scope_for
+from panicless.stream.monitor import Monitor
+from panicless.stream.report import dashboard
+
+GOOD = b"<190>Dec 26 13:02:09 myshop: v1|catalog|200|1|0.019"
+
+
+@pytest.mark.parametrize("ingress", ["web", "onion"])
+def test_scopes_are_bound_by_owner_and_checked_on_every_restore(tmp_path, ingress):
+    scope = scope_for(ingress)
+    assert scope == (ONION_SCOPE if ingress == "onion" else SCOPE)
+    other = SCOPE if ingress == "onion" else ONION_SCOPE
+    path = tmp_path / "profile.json"
+    m = Monitor(restore(path, scope), 100)
+    for i in range(100):
+        m.receive(GOOD, 100 + i)
+    save(path, m.state.model_dump_json().encode())
+    with pytest.raises(ValueError):
+        restore(path, other)
+    view = dashboard(m.snapshot(201))
+    assert ("Onion · сборка C" in view) == (ingress == "onion")
+    assert ("Веб · сборка C" in view) == (ingress == "web")
+    assert restore(path, scope) == m.state and m.state.learned == 5
+    with pytest.raises(ValueError):
+        scope_for("auto")
+
+
+def valid():
+    return dict(
+        ingress="onion",
+        groups=9,
+        requests=180,
+        learned=5,
+        excluded=4,
+        alerts=1,
+        total_alerts=2,
+        total_requests=220,
+        order_cooldown=dict(
+            reads=[401] * 3,
+            writes=[422] * 3,
+            retry_after=[15, 15],
+            signed_in=200,
+            corrected=201,
+            independent=422,
+            added=1,
+            restored=[401, 422],
+        ),
+        cooldown=dict(
+            denials=[403] * 3,
+            retry_after=[15, 13],
+            independent=403,
+            guest=401,
+            manager=[200, 200],
+            checkout=201,
+            restored=403,
+        ),
+        phases=["learning"] * 4 + ["ready", "watch", "alert", "recovering", "recovered"],
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ingress": "web"},
+        {"groups": 8},
+        {"started": 100},
+        {"alerts": False},
+        {"phases": ["ready"] * 9},
+        {"requests": 181},
+        {"total_alerts": 1},
+        {"total_requests": 219},
+        {"order_cooldown": None},
+        {"learned": 9},
+        {"excluded": 0},
+        {"address": "private-example"},
+    ],
+)
+def test_incomplete_or_extra_tor_measurements_leave_no_report(tmp_path, change):
+    with pytest.raises(ValueError):
+        evidence(tmp_path, valid() | change)
+    assert not list(tmp_path.iterdir())
+    evidence(tmp_path, valid())
+    assert "180" in (tmp_path / "onion-traffic.html").read_text()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(reads=[401, 401]),
+        dict(writes=[422, 422, 429]),
+        dict(retry_after=[15, 0]),
+        dict(added=True),
+        dict(added=2),
+        dict(added=0),
+        dict(restored=[422, 401]),
+        dict(confirmed=True),
+        dict(independent=429),
+        dict(corrected=429),
+        dict(signed_in=401),
+    ],
+)
+def test_require_complete_anonymous_order_evidence(tmp_path, change):
+    data = valid()
+    data["order_cooldown"].update(change)
+    with pytest.raises(ValueError):
+        evidence(tmp_path, data)
+    assert not list(tmp_path.iterdir())
+
+
+def test_disposable_compose_never_reuses_live_volumes(monkeypatch, tmp_path):
+    commands = []
+
+    def invoke(args, **kw):
+        commands.append(args)
+        return SimpleNamespace(returncode=2 if "up" in args else 0)
+
+    monkeypatch.setattr(private_lab.subprocess, "run", invoke)
+    with pytest.raises(ValueError):
+        private_lab.run_private_lab(streaming=tmp_path)
+    start, stop = commands
+    assert start[:8] == stop[:8]
+    assert start[3].startswith("panicless-onion-")
+    assert Path(start[7]).name == "traffic.yaml"
+    assert start[-1] == "observer"
+    assert stop[-4:] == ["down", "--timeout", "5", "--volumes"]
+    overlay = Path(start[7]).read_text()
+    assert "ports:" not in overlay and "external:" not in overlay
+    assert "network_mode: service:waf" in overlay and "MYSHOP_INGRESS: onion" in overlay
+
+
+def test_bootstrap_waits_only_for_initial_signal(monkeypatch):
+    import runpy
+    import sys
+
+    from examples.myshop.live import check_shop
+
+    clock = []
+    frames = []
+    monkeypatch.setitem(sys.modules, "check_shop", check_shop)
+    monkeypatch.setitem(
+        sys.modules, "journey", SimpleNamespace(read=lambda: frames.pop(0), visit=None)
+    )
+    module = runpy.run_path(str(private_lab.HERE / "onion/stream_check.py"))
+    sample = module["sample"]
+    sample.__globals__["time"] = SimpleNamespace(sleep=clock.append)
+    state = dict(scope=module["SCOPE"], invalid=0, gaps=0, discarded=0, groups=0)
+    wait = dict(state=state, delivery="waiting", storage_ok=True, partial=0)
+    frames.extend([wait] * 4 + [wait | {"delivery": "live"}])
+    assert sample(0) == state and len(clock) == 4
+    for change in (
+        {"storage_ok": False},
+        {"partial": 1},
+        {"delivery": "degraded"},
+        {"delivery": "stale"},
+        {"state": state | {"gaps": 1}},
+        {"state": state | {"groups": 1}},
+    ):
+        frames.append(wait | change)
+        with pytest.raises(ValueError):
+            sample(0)
+    frames.append(wait)
+    with pytest.raises(ValueError):
+        sample(1)
+    assert len(clock) == 4
+    frames.extend([wait] * 60)
+    with pytest.raises(ValueError, match="Incomplete observation"):
+        sample(0)
+    assert len(clock) == 64 and not frames

@@ -1,0 +1,44 @@
+# No published ports or external interfaces. The test inherits only the WAF's loopback.
+name: panicless-onion-lab
+services:
+  waf:
+    image: panicless-myshop-waf:local
+    pull_policy: never
+    network_mode: none
+    environment:
+      PORT: "4747"
+      BACKEND: http://127.0.0.1:18000
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "Off"
+      MODSEC_AUDIT_LOG: /dev/null
+      NGINX_WORKER_PROCESSES: "1"
+      SERVER_NAME: localhost
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 384m
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+  transport:
+    image: panicless-myshop-onion:local
+    build: .
+    pull_policy: never
+    depends_on:
+      waf:
+        condition: service_started
+    network_mode: service:waf
+    init: true
+    read_only: true
+    environment:
+      MYSHOP_BUILD: C
+      MYSHOP_INGRESS: onion
+      MYSHOP_HEADERS: "1"
+    volumes:
+      - ../check_shop.py:/shop/check_shop.py:ro
+    tmpfs:
+      - /tmp:size=192m,mode=1777,noexec,nosuid,nodev
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: 384
+    mem_limit: 1g
+    cpus: 2

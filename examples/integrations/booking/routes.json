@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "session_cookie": "booking_session",
+  "routes": [
+    {"method":"POST", "path":"/session", "operation":"booking.login", "action":"login"},
+    {"method":"GET", "path":"/rooms", "operation":"booking.rooms", "action":"read"},
+    {"method":"GET", "path":"/reservations", "operation":"booking.list", "action":"list"},
+    {"method":"POST", "path":"/reservations", "operation":"booking.create", "action":"write"},
+    {"method":"GET", "path":"/reservations/export", "operation":"booking.export", "action":"export",
+     "roles":{"viewer":"deny","operator":"allow"}}
+  ]
+}

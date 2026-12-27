@@ -1,0 +1,3 @@
+# This UI is same-origin. Preserve role decisions and defer to existing access checks.
+js_access protection.check;
+js_header_filter protection.record;

@@ -1,0 +1,5 @@
+{
+  "grants": [
+    {"project": "myshop", "environment": "staging", "actor": "operator", "role": "owner"}
+  ]
+}

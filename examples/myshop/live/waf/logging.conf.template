@@ -1,0 +1,53 @@
+js_import protection from /etc/nginx/myshop-export.js;
+js_shared_dict_zone zone=myshop_exports:1M timeout=30s evict;
+js_shared_dict_zone zone=myshop_orders:1M timeout=30s evict;
+js_var $myshop_order_key "";
+js_var $myshop_paused 0;
+proxy_hide_header X-Panicless-Guard;
+
+# Never log URLs, IPs, cookies, credentials, or request/response bodies.
+error_log /dev/stderr crit;
+map $http_x_panicless_operation $op_id {
+    default "";
+    "~^[a-f0-9]{32}$" $http_x_panicless_operation;
+}
+map "$uri:$op_id" $record_control {
+    default 0;
+    "~^/api/control:[a-f0-9]{32}$" 1;
+}
+map $server_port $shop_policy {
+    8080 shop-control-v1;
+    4747 shop-control-v1;
+    8081 shop-v1;
+    default unknown;
+}
+map "$status:$upstream_status" $probe_decision {
+    default unknown;
+    "403:" deny;
+    "200:200" allow;
+}
+# Only echo the validated canary ID for a denial with no upstream response.
+map "$record_control:$probe_decision" $blocked_operation {
+    default "";
+    "1:deny" $op_id;
+}
+add_header X-Panicless-Blocked-Operation $blocked_operation always;
+proxy_hide_header X-Panicless-Blocked-Operation;
+log_format control escape=json '{"id":"$op_id","policy":"$shop_policy","decision":"$probe_decision","status":$status,"upstream":"$upstream_status"}';
+access_log /tmp/shop-controls.jsonl control if=$record_control;
+# One owner and one value for every response at the protected entry point.
+proxy_hide_header X-Content-Type-Options;
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Panicless-Proxy "modsecurity-crs/4.32.0" always;
+proxy_hide_header X-Panicless-Proxy;
+
+# Private listener for the reference policy. It serves only the canary, with CRS enabled.
+server {
+    listen 8081;
+    server_name waf;
+    location = /api/control {
+        proxy_set_header Host waf;
+        proxy_pass ${BACKEND};
+    }
+    location / { return 404; }
+}

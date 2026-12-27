@@ -1,0 +1,15 @@
+{
+  "format": "panicless.controls.v1",
+  "id": "shop-safety",
+  "version": "1.0.0",
+  "profiles": ["web", "onion"],
+  "mode": "observe",
+  "rules": [
+    {"id": "roles", "kind": "coverage"},
+    {"id": "account", "kind": "nosniff", "group": "account", "minimum": 2},
+    {"id": "catalog", "kind": "nosniff", "group": "catalog"},
+    {"id": "storefront", "kind": "nosniff", "group": "storefront"},
+    {"id": "proxy", "kind": "waf"},
+    {"id": "route", "kind": "transport"}
+  ]
+}

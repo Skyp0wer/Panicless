@@ -1,0 +1,6 @@
+# Negative control for the isolated traffic regression. No other rule changes.
+services:
+  waf:
+    environment:
+      MYSHOP_EXPORT_GUARD: "off"
+      MYSHOP_ORDER_GUARD: "off"

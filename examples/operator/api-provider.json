@@ -1,0 +1,11 @@
+{
+  "mode": "api",
+  "host": "provider.example.invalid",
+  "port": 443,
+  "model": "example",
+  "credential": "TEAM",
+  "sections": ["access", "checks"],
+  "calls_per_month": 5,
+  "monthly_kopecks": 5000,
+  "reserve_kopecks": 1000
+}

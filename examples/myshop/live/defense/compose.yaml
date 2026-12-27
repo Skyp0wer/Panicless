@@ -1,0 +1,47 @@
+# Only the fixed demonstration images, no external interface, port or persistent data.
+name: panicless-defense
+x-runtime: &common
+  pull_policy: never
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  cpus: 1
+  mem_limit: 384m
+  pids_limit: 64
+  tmpfs:
+    - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+  logging:
+    driver: none
+services:
+  shop:
+    <<: *common
+    image: panicless-myshop:local
+    read_only: true
+    network_mode: none
+    extra_hosts:
+      - "waf=127.0.0.1"
+    environment:
+      MYSHOP_INGRESS: web
+    volumes:
+      - ../check_shop.py:/shop/check_shop.py:ro
+      - ./workload.py:/shop/workload.py:ro
+      - ./commerce.py:/shop/commerce.py:ro
+      - ./cases.py:/shop/cases.py:ro
+    command: ["sleep", "180"]
+  waf:
+    <<: *common
+    image: panicless-myshop-waf:local
+    network_mode: service:shop
+    healthcheck:
+      disable: true
+    environment:
+      PORT: "8080"
+      BACKEND: http://127.0.0.1:18000
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "On"
+      MODSEC_AUDIT_LOG: /tmp/defense.audit
+      MODSEC_AUDIT_LOG_FORMAT: JSON
+      MODSEC_AUDIT_LOG_PARTS: AHZ
+      NGINX_WORKER_PROCESSES: "1"
+      SERVER_NAME: localhost
+    volumes:
+      - ./trace.conf.template:/etc/nginx/templates/conf.d/trace.conf.template:ro

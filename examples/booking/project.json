@@ -1,0 +1,16 @@
+{
+  "project": "booking",
+  "environment": "staging",
+  "source": "urn:example:booking:ci",
+  "profiles": [
+    "web",
+    "onion"
+  ],
+  "package": "example/export-access@0.1.0",
+  "binding_revision": 3,
+  "requirement": "export.restricted.v1",
+  "tests": {
+    "without_permission": "booking.export.viewer",
+    "with_permission": "booking.export.operator"
+  }
+}

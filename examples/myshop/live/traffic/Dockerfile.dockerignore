@@ -1,0 +1,11 @@
+*
+!panicless/
+panicless/*
+!panicless/inputs.py
+!panicless/models.py
+!panicless/page.py
+!panicless/stream/
+panicless/stream/*
+!panicless/stream/*.py
+!examples/myshop/live/traffic/service.py
+!examples/myshop/live/requirements.txt

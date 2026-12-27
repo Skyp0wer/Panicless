@@ -1,0 +1,40 @@
+{
+  "format": "panicless.package.v1",
+  "id": "example/export-access",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "maintainers": [
+    "example/reviewers"
+  ],
+  "requires": [
+    "org.example.panicless.check.observed.v1"
+  ],
+  "mode": "observe",
+  "profiles": [
+    "web",
+    "onion"
+  ],
+  "required_fields": [
+    "subject",
+    "observed_decision"
+  ],
+  "requirements": [
+    {
+      "id": "export.restricted.v1",
+      "title": "Экспорт доступен только с разрешением",
+      "cases": [
+        {
+          "id": "without_permission",
+          "subject": "authenticated",
+          "expected": "deny"
+        },
+        {
+          "id": "with_permission",
+          "subject": "authenticated",
+          "expected": "allow"
+        }
+      ],
+      "on_missing": "insufficient_data"
+    }
+  ]
+}

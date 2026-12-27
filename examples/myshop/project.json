@@ -1,0 +1,16 @@
+{
+  "project": "myshop",
+  "environment": "staging",
+  "source": "urn:example:myshop:ci",
+  "profiles": [
+    "web",
+    "onion"
+  ],
+  "package": "example/export-access@0.1.0",
+  "binding_revision": 3,
+  "requirement": "export.restricted.v1",
+  "tests": {
+    "without_permission": "orders.export.viewer",
+    "with_permission": "orders.export.manager"
+  }
+}

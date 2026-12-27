@@ -1,0 +1,8 @@
+{
+  "mode": "local",
+  "model": "example",
+  "host": "127.0.0.1",
+  "port": 11434,
+  "sections": ["access", "checks"],
+  "calls_per_month": 3
+}

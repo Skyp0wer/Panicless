@@ -1,0 +1,31 @@
+{
+  "project": "myshop",
+  "environment": "staging",
+  "deployment": "release-184",
+  "build": "build-184",
+  "previous_build": "build-183",
+  "package": "example/export-access@0.1.0",
+  "binding_revision": 3,
+  "expected": 4,
+  "observed": 3,
+  "passed": 2,
+  "violations": 1,
+  "missing": 1,
+  "changes": [
+    {
+      "ingress": "web",
+      "test_id": "orders.export.viewer",
+      "status": "violation",
+      "expected_decision": "deny",
+      "observed_decision": "allow",
+      "evidence_ref": "ci:run-184:attempt-1:case-07"
+    },
+    {
+      "ingress": "onion",
+      "test_id": "orders.export.manager",
+      "status": "insufficient_data",
+      "expected_decision": "allow",
+      "observed_decision": null
+    }
+  ]
+}

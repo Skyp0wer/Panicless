@@ -1,0 +1,102 @@
+name: panicless-myshop
+x-runtime: &runtime
+  image: panicless-myshop:local
+  pull_policy: never
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+  mem_limit: 256m
+  cpus: 1
+services:
+  shop:
+    <<: *runtime
+    build: .
+    networks: [backend]
+    environment:
+      MYSHOP_BUILD: C
+      MYSHOP_INGRESS: web
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      start_period: 3s
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  observer:
+    # Only the network namespace that owns the datagram receiver.
+    sysctls:
+      net.unix.max_dgram_qlen: 512
+    extends:
+      file: ./traffic/observer.yaml
+      service: observer
+    build:
+      context: ../../..
+      dockerfile: examples/myshop/live/traffic/Dockerfile
+    networks: [monitor]
+    ports: ["127.0.0.1:18766:8090"]
+  waf:
+    image: panicless-myshop-waf:local
+    build:
+      context: ./waf
+      additional_contexts:
+        storefront: ./public
+    pull_policy: never
+    depends_on:
+      shop:
+        condition: service_healthy
+      observer:
+        condition: service_started
+        required: false
+    volumes:
+      - ./traffic/traffic.conf.template:/etc/nginx/templates/conf.d/traffic.conf.template:ro
+      - type: volume
+        source: signals
+        target: /run/panicless
+        read_only: true
+        volume:
+          nocopy: true
+    networks: [backend, edge]
+    ports: ["127.0.0.1:18765:8080"]
+    environment:
+      MYSHOP_EXPORT_GUARD: "${MYSHOP_EXPORT_GUARD:-enforce}"
+      MYSHOP_ORDER_GUARD: "${MYSHOP_ORDER_GUARD:-enforce}"
+      BACKEND: http://shop:8000
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "Off"
+      MODSEC_AUDIT_LOG: /dev/null
+      NGINX_WORKER_PROCESSES: "1"
+      SERVER_NAME: localhost
+    healthcheck:
+      test: ["CMD", "curl", "--silent", "--fail", "--max-time", "3", "http://localhost:8080/health"]
+      start_period: 6s
+      interval: 10s
+      timeout: 4s
+      retries: 5
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 384m
+    cpus: 1
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+  lab:
+    <<: *runtime
+    profiles: [lab]
+    network_mode: none
+    environment:
+      MYSHOP_LAB: "1"
+    command: ["python", "run_lab.py"]
+networks:
+  backend:
+    internal: true
+  edge: {}
+  monitor:
+    # Docker Desktop suppresses loopback port mappings on internal networks.
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+volumes:
+  profile: {}
+  signals: {}

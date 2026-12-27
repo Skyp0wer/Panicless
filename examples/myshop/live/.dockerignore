@@ -1,0 +1,12 @@
+*
+!requirements.txt
+!shop.py
+!check_shop.py
+!run_lab.py
+!public/
+!public/index.html
+!public/shop.css
+!public/shop.js
+!public/simple.css
+!public/simple.LICENSE.txt
+!control.py

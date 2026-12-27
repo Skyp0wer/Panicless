@@ -1,0 +1,24 @@
+# Shared restrictions for the local web observer and its disposable acceptance copy.
+services:
+  observer:
+    image: panicless-myshop-observer:local
+    pull_policy: never
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    pids_limit: 32
+    # Same 0.5 CPU limit, smaller scheduling gaps while a health check runs.
+    cpu_period: 10000
+    cpu_quota: 5000
+    logging:
+      driver: none
+    volumes:
+      - signals:/run/panicless
+      - profile:/state
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8090/health', timeout=2).close()"]
+      start_period: 3s
+      interval: 10s
+      timeout: 3s
+      retries: 3
