@@ -1,0 +1,29 @@
+name: Вопрос или предложение
+description: Поделитесь опытом, задайте вопрос или предложите улучшение.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Это публичная форма.** О возможной уязвимости [сообщите приватно](https://github.com/Skyp0wer/Panicless/security/advisories/new).
+        Используйте вымышленный пример. Исключите адреса onion, имена сервисов, токены, cookie, заказы, дампы, профили и журналы.
+  - type: textarea
+    id: context
+    attributes:
+      label: Что вы хотели сделать
+      description: Опишите задачу своими словами. Достаточно пары предложений.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Что осталось непонятным или что вы бы изменили
+      description: Если есть идея, расскажите, как поймёте, что стало лучше.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Перед публикацией
+      options:
+        - label: Проверил текст и вложения. В них нет приватных данных или описания уязвимости.
+          required: true

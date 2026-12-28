@@ -1,0 +1,49 @@
+name: Ошибка или ложная блокировка
+description: Расскажите, что ожидали увидеть и что произошло в Panicless.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Это публичная форма.** О возможной уязвимости [сообщите приватно](https://github.com/Skyp0wer/Panicless/security/advisories/new).
+        Используйте вымышленный пример. Исключите адреса onion, имена сервисов, токены, cookie, заказы, дампы, профили и журналы.
+  - type: input
+    id: version
+    attributes:
+      label: Версия или коммит Panicless
+      description: Если знаете, добавьте версии ОС, Docker и Compose. Можно указать «не знаю».
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Где возникла проблема
+      options:
+        - Установка или обновление
+        - Доступность приложения
+        - Обычное действие заблокировано
+        - Наблюдатель или тревоги
+        - Проверки выпуска
+        - Другое
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести на тестовых данных
+      placeholder: Открыл MyShop, вошёл в роли покупателя и оформил один заказ.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Что ожидали и что получили
+      description: Достаточно результата операции и кода ответа. Укажите, как часто это бывает.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Перед публикацией
+      options:
+        - label: Проверил текст и вложения. В них нет приватных данных или описания уязвимости.
+          required: true
