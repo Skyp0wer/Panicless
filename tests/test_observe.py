@@ -56,6 +56,26 @@ def run(tmp, ingress, data, *options):
     )
 
 
+@pytest.mark.parametrize("ingress", ["web", "onion"])
+def test_periodic_write_preserves_counts_but_never_inserts_an_incomplete_group(tmp_path, ingress):
+    report = install(tmp_path)
+    key = observe.identity(report, ingress)
+    path = tmp_path / "traffic" / key / "profile.json"
+
+    def data():
+        yield LINE
+        # Simulate reading the checkpoint while the importer is still active.
+        saved = observe.restore(path, key)
+        assert saved.discarded == 1 and not saved.groups
+        assert observe.summary(tmp_path, report, ingress)["total"] == 1
+        yield from [LINE] * 19
+
+    assert not observe.consume(tmp_path, ADMIN, ingress, "release-183", tmp_path / "out", data())
+    complete = observe.restore(path, key)
+    assert complete.groups == 1 and not complete.discarded
+    assert observe.summary(tmp_path, report, ingress)["total"] == 20
+
+
 def test_two_streams_equality_restart_label_and_release_change(tmp_path):
     a = install(tmp_path)
     assert run(tmp_path, "web", (LINE + b"\n") * 100).returncode == 0

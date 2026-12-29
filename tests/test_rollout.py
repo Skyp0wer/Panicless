@@ -211,19 +211,38 @@ def test_optional_controls_and_signals_in_job(site, tmp_path):
         assert checked.signals["web"].public_tls
 
 
+def test_application_cycle_updates_observer_only_on_a_stable_listener(site):
+    old = runtime(site.config)
+    ids = {**old.images, "relay": "c" * 64}
+    before = old.model_copy(update={"images": ids, "builds": ids})
+    cycle = incoming(site).cycle
+    after = before.model_copy(update={"cycle": cycle})
+    left, right = before.spec(site), after.spec(site)
+    changed = {s for s, spec in left["services"].items() if right["services"][s] != spec}
+    assert changed == {"observer-onion", "observer-web"}
+    for ingress in site.config.listeners:
+        assert before.scope(ingress) != after.scope(ingress)
+        for lane in ("a", "b"):
+            slot = f"slot-{lane}-{ingress}"
+            assert left["volumes"][slot]["labels"]["io.panicless.instance"] == site.config.instance
+
+
 def test_purge_uses_exact_own_volume_names(site, monkeypatch):
     engine = Engine(site)
     valid = site.project + "_profile-" + "a" * 20
     invalid = site.project + "-other_profile-" + "a" * 20
+    slot = site.project + "_slot-b-onion"
     calls = []
 
     def invoke(*args):
         calls.append(args)
-        return "\n".join([valid, invalid, "other_unrelated"])
+        return "\n".join(
+            [valid, invalid, "other_unrelated", slot, slot + "-other", site.project + "_slot-c-web"]
+        )
 
     monkeypatch.setattr(engine, "run", invoke)
     engine.purge_profiles()
-    assert len(calls) == 2 and calls[1] == ("volume", "rm", valid)
+    assert calls[1:] == [("volume", "rm", valid), ("volume", "rm", slot)]
     assert "label=com.docker.compose.project=" + site.project in calls[0]
     assert "label=io.panicless.instance=" + site.config.instance in calls[0]
 

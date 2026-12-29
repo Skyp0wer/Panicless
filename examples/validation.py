@@ -9,6 +9,7 @@ from panicless.stream.monitor import Snapshot
 from panicless.waf import WafEvidence
 
 from .myshop.live.runner import Audit, verify_demo
+from .myshop.live.traffic.onion import LearningResult
 
 
 def require(condition):
@@ -160,7 +161,10 @@ def defense(reader, info):
     require(values["B"]["report"]["waf"] == "verified" and values["B"]["report"]["violations"] == 1)
     stream = reader.json("traffic-test/traffic-test.json")
     require(
-        stream["exit"] == 0
+        type(stream["exit"]) is int
+        and stream["exit"] == 0
+        and stream["stage"] == "готово"
+        and "mismatch" not in stream
         and stream["offline"]["catalog"] == 200
         and stream["offline"]["controls"] == [200, 403, 200]
         and stream["guard_offline"] == [403, 403, 403, 429]
@@ -181,15 +185,8 @@ def both_paths(reader):
     onion = path(reader, "onion", {"onion"})
     both = path(reader, "both", {"web", "onion"})
     path(reader, "traffic-onion", {"onion"})
-    observation = reader.json("traffic-onion/onion-traffic.json")
-    require(
-        observation["ingress"] == "onion"
-        and observation["requests"] == 180
-        and observation["groups"] == 9
-        and observation["learned"] == 5
-        and observation["cooldown"]["checkout"] == 201
-    )
-    return dict(standalone=onion, together=both, stream_requests=180)
+    observation = LearningResult.model_validate(reader.json("traffic-onion/onion-traffic.json"))
+    return dict(standalone=onion, together=both, stream_requests=observation.requests)
 
 
 def limits(env):

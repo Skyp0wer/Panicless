@@ -140,6 +140,18 @@ def test_no_unsafe_recommendation(config, frame, reason):
         assert not result["review"] and result["operations"][-1]["reason"] == reason
 
 
+def test_live_mode_change_invalidates_approval_but_preserves_observations(config):
+    m = monitor(config)
+    assert assess(config, "web", m.snapshot(105), "protect")["review"]
+    m.receive(PREFIX + b"pnone|200|1|0.020|7;s.1.0.0.u.0", 106)
+    m.receive(PREFIX + b"pnone|200|1|0.020|8;l.0.0.0.u.0", 107)
+    s = m.snapshot(107)
+    assert s.state.survey.recovering == 20
+    assert sum(s.state.survey.hours) == s.total == 5
+    assert s.state.discarded == 5 and not s.state.gaps
+    assert not assess(config, "web", s, "protect")["review"]
+
+
 def test_shadow_expires_and_is_never_an_access_grant(config):
     m = monitor(config)
     later = 101 + MAX_AGE

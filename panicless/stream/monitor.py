@@ -1,17 +1,20 @@
 """Bounded in-process counters. No raw requests or per-visitor state."""
 
+import time
 from collections import Counter
 from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
 from ..models import Record
-from .model import SIZE, Hold, State, hold_reason, measure
+from .model import SIZE, WARMUP, Hold, State, hold_reason, measure
+from .partial import Tail
 from .signals import ACTIONS, Action, Cooldown, Count, Event, GuardPulse, Pauses, Timestamp, unpack
 from .survey import Mode, Survey, decode
+from .wire import STALE as STALE
 
-STALE = 35
 IDLE = 300
+Timing = Literal["pace", "latency", "both"]
 
 
 class Recent(Pauses):
@@ -44,6 +47,38 @@ class Snapshot(Record):
     paused_pending: Count = 0
     order_reads_pending: Count = 0
     checkouts_pending: Count = 0
+
+    @property
+    def warmup_remaining(self) -> int:
+        """Only accepted groups count. A screening pass may reduce the candidate set."""
+        return 0 if self.mode == "observe" else max(0, WARMUP - self.state.learned)
+
+    @property
+    def recovery_remaining(self) -> int:
+        # A previous recovering row loses continuity on restart, idle or loss.
+        if not self.state.open_alert or self.mode == "observe":
+            return 0
+        row = self.state.last
+        return 1 if not self.interrupted and row and row.phase == "recovering" else 2
+
+    @property
+    def timing_signal(self) -> Timing | None:
+        """Only describe the latest continuous group. Keep the original alert intact."""
+        row = self.state.last
+        if not row or self.interrupted or self.mode == "observe" or not row.changes:
+            return None
+        metrics = {change.metric for change in row.changes}
+        if metrics == {"pace", "latency"}:
+            return "both"
+        if metrics == {"pace"}:
+            return "pace"
+        if metrics == {"latency"}:
+            return "latency"
+        return None
+
+    @property
+    def timing_only(self) -> bool:
+        return self.timing_signal is not None
 
     @property
     def paused_exports(self) -> int:
@@ -114,10 +149,12 @@ class Monitor:
         self.rules = 0
         self.minute: dict[int, Counter[str]] = {}
         self.batch: list[Event] = []
+        self.tail: Tail | None = None
         self.first = 0.0
         # Volatile arrival times never enter a checkpoint, survey or live snapshot.
         self._start_ns: int | None = None
         self._latest_ns: int | None = None
+        self._request_read_ns: int | None = None
         self.continuous = False
         self.degraded = False
         self.stale = False
@@ -139,14 +176,29 @@ class Monitor:
             monitor._break(gap=True)
         return monitor
 
-    def _finish_batch(self):
+    def _include_pauses(self, state: State):
         for event in self.batch:
             if isinstance(event, Cooldown):
-                self.state.add_pause(event.action)
+                state.add_pause(event.action)
+
+    def checkpoint(self) -> bytes:
+        # A stopped process cannot prove that its in-memory batch survived.
+        # Save its counts, never its samples. Only scalar counters change on
+        # this copy. The running batch can still finish and be scored once.
+        state = self.state
+        if self.batch:
+            state = state.model_copy()
+            state.discarded += len(self.batch)
+            self._include_pauses(state)
+        return state.model_dump_json().encode()
+
+    def _finish_batch(self):
+        self._include_pauses(self.state)
         self.batch.clear()
-        self._start_ns = self._latest_ns = None
+        self._start_ns = self._latest_ns = self._request_read_ns = None
 
     def _break(self, *, gap: bool):
+        self.tail = None
         self.state.discarded += len(self.batch)
         self._finish_batch()
         if gap:
@@ -157,7 +209,29 @@ class Monitor:
         self.continuous = False
         self.dirty = True
 
+    def _interrupt_delivery(self):
+        if self.signal is not None and not self.stale:
+            self._break(gap=True)
+        self.tail = None
+        self.signal = self.guard_at = None
+        self.stale = False
+
+    def replace_source(self):
+        """A new receive queue cannot claim continuity with the previous one."""
+        self._interrupt_delivery()
+        self.sequence = None
+        self.degraded = False
+
+    def clock_changed(self, now: int):
+        """Keep durable counts and the socket serial. Never re-date old activity."""
+        self._interrupt_delivery()
+        self.request = None
+        self.minute.clear()
+        self.started = min(self.started, now)
+
     def tick(self, now: float):
+        if self.tail and not self.tail.fresh(time.monotonic_ns()):
+            self.tail = None
         for second in list(self.minute):
             if second <= int(now) - 60 or second > int(now):
                 del self.minute[second]
@@ -172,6 +246,7 @@ class Monitor:
             self._break(gap=False)
 
     def receive(self, frame: bytes, now: float, *, arrived_ns: int | None = None):
+        tail, self.tail = self.tail, None
         try:
             prefix, separator, extra = frame.partition(b";")
             event, sequence = unpack(prefix)
@@ -198,8 +273,12 @@ class Monitor:
             self._break(gap=False)
         self.sequence = sequence
         if sample is not None:
+            if tail and (event.action != "pulse" or (event.status == 200 and event.upstream)):
+                tail.apply(self, sequence, mode, rules, arrived_ns, now)
             if self.mode is not None and (mode != self.mode or rules != self.rules):
                 self._break(gap=False)
+                if self.state.survey:
+                    self.state.survey.interrupt()
             self.mode, self.rules = mode, rules
             if event.action != "pulse":
                 if self.state.survey is None:
@@ -260,7 +339,10 @@ class Monitor:
             self.first = now
             self._start_ns = arrived_ns
             self._latest_ns = arrived_ns
+        # Pulse frames validate transport continuity but cannot restart the customer idle timer.
+        self._request_read_ns = time.monotonic_ns() if arrived_ns is not None else None
         self.batch.append(event)
+        self.dirty = True
         if len(self.batch) == SIZE:
             duration = now - self.first
             if self._start_ns is not None and arrived_ns is not None:
@@ -268,7 +350,6 @@ class Monitor:
             self.state.score(measure(self.batch, duration), int(now), continuous=self.continuous)
             self.continuous = True
             self._finish_batch()
-            self.dirty = True
 
     def snapshot(self, now: float) -> Snapshot:
         self.tick(now)

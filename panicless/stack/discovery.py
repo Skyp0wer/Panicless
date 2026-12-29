@@ -8,6 +8,7 @@ from ..inputs import CONFIG_LIMIT, read_input, unique_json
 from ..sdk import OPERATION
 from ..stream.monitor import Snapshot
 from ..stream.survey import Observed, Survey
+from . import revision
 from .engine import Engine, activate
 from .health import ERRORS, live, report, snapshot
 from .mode import Policy, eligible, operations
@@ -175,18 +176,27 @@ def choose(engine, previous, ingress: str, target: str, review: str | None):
     c = previous.config
     if engine.site.config != c or ingress not in c.listeners:
         raise SetupError("Вход не настроен или конфигурация изменилась.")
+    confirm = None
     if target in ("observe", "learn"):
         if review:
             raise SetupError("Для отключения правил код не нужен.")
         policy = Policy(mode=target)
     else:
-        analysis = inspect(engine, previous, ingress, target)
-        if not analysis["review"] or analysis["review"] != review:
-            raise SetupError(
-                "Сначала проверьте актуальную оценку через insights и укажите --approve."
-            )
-        policy = Policy(mode=target, approved=analysis["approved"], review=review)
+
+        def confirm():
+            analysis = inspect(engine, previous, ingress, target)
+            if not analysis["review"] or analysis["review"] != review:
+                raise SetupError(
+                    "Сначала проверьте актуальную оценку через insights и укажите --approve."
+                )
+            return analysis["approved"]
+
+        policy = Policy(mode=target, approved=confirm(), review=review)
     policy.check(c)
+    if previous.routed:
+        updated = revision.with_policy(previous, ingress, policy)
+        result = revision.switch(engine, previous, updated, ingress=ingress, confirm=confirm)
+        return {**result, "kind": "mode", "changed": ingress}
     updated = previous.model_copy(update={"policies": {**previous.policies, ingress: policy}})
     activate(engine, updated)
     try:

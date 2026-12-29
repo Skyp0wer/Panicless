@@ -5,7 +5,7 @@ import os
 import socket
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 import uvicorn
@@ -15,19 +15,16 @@ from starlette.responses import HTMLResponse, Response
 from starlette.routing import Route
 
 from panicless.inputs import unique_json
+from panicless.stream import partial
 from panicless.stream.checkpoint import owner, restore, save
+from panicless.stream.clock import ObserverClock
+from panicless.stream.connections import tracked
 from panicless.stream.datagrams import DatagramReader
 from panicless.stream.model import Decision, scope_for
 from panicless.stream.monitor import Monitor
+from panicless.stream.receiver import channel
 from panicless.stream.report import dashboard
-
-# Gaps, recent activity and guard freshness use the reader's monotonic clock.
-EPOCH = time.time() - time.monotonic()
-
-
-def now() -> float:
-    return EPOCH + time.monotonic()
-
+from panicless.stream.wire import IDLE_POLL
 
 EDGE = os.environ.get("PANICLESS_SCOPE")
 PROFILE = EDGE or scope_for(os.environ.get("MYSHOP_INGRESS", "web"))
@@ -50,7 +47,7 @@ async def flush(monitor, path):
     monitor.dirty = False
     try:
         # Capture on the event loop, fsync outside the datagram reader.
-        data = monitor.state.model_dump_json().encode()
+        data = monitor.checkpoint()
         await asyncio.to_thread(save, path, data)
         monitor.storage_ok = True
     except (OSError, ValueError):
@@ -60,10 +57,12 @@ async def flush(monitor, path):
 
 @asynccontextmanager
 async def lifespan(app):
-    with owner(DIRECTORY) as path, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+    with owner(DIRECTORY) as path, ExitStack() as stack:
         try:
             state = restore(path, PROFILE)
-            monitor = Monitor.for_datagrams(state, now())
+            original = partial.checkpoint(state)
+            monitor = Monitor.for_datagrams(state, time.time())
+            now = ObserverClock(monitor)
             if EDGE or monitor.dirty:
                 save(path, state.model_dump_json().encode())
                 monitor.dirty = False
@@ -73,21 +72,30 @@ async def lifespan(app):
             yield
             return
         app.state.monitor = monitor
-        if SOCKET.is_socket():
-            SOCKET.unlink()
-        receiver.setblocking(False)
-        datagrams = DatagramReader(receiver)
-        receiver.bind(str(SOCKET))
-        SOCKET.chmod(0o660)
+        app.state.clock = now
+        shared = bool(EDGE and os.getenv("PANICLESS_SHARED_FEED") == "1")
+        receiver, lease = stack.enter_context(channel(SOCKET, scope=PROFILE if shared else None))
+        datagrams = DatagramReader(receiver, lease.pending if shared else None)
+        if lease:
+            monitor.tail = partial.read(lease.take_tail(), original)
 
         def collect():
             datagrams.collect(monitor, now)
+
+        def replay():
+            # Drain the bounded transfer before accepting service or shutting
+            # down. Live datagrams have a later serial and remain on the socket.
+            while datagrams.pending:
+                collect()
+
+        replay()
 
         # Only the owner volume contains this socket. It is not mounted into
         # NGINX, and there is no HTTP or datagram command interface.
         lock = asyncio.Lock()
         done = asyncio.Event()
 
+        @tracked
         async def review(reader, writer):
             try:
                 request = await asyncio.wait_for(reader.readline(), timeout=2)
@@ -109,12 +117,39 @@ async def lifespan(app):
         control = await asyncio.start_unix_server(review, str(CONTROL), limit=512, backlog=4)
         CONTROL.chmod(0o600)
 
+        def reconnect():
+            # A relay restart creates a different queue. Never let a healthy
+            # dashboard continue reading an orphaned descriptor.
+            nonlocal receiver, lease, datagrams
+            if lease is None:
+                return
+            try:
+                if lease.current(SOCKET):
+                    return
+                pending = ExitStack()
+                with pending:
+                    new, fresh = pending.enter_context(channel(SOCKET, scope=PROFILE))
+                    reader = DatagramReader(new, fresh.pending)
+                    loop.add_reader(new, collect)
+                    loop.remove_reader(receiver)
+                    stack.close()
+                    stack.enter_context(pending.pop_all())
+                    receiver, lease, datagrams = new, fresh, reader
+                    monitor.replace_source()
+                    replay()
+            except (OSError, ValueError):
+                # Retain the old reader until a verified replacement is ready.
+                # A stale signal is still reported by the normal delivery clock.
+                return
+
         async def upkeep():
             while not done.is_set():
+                reconnect()
+                datagrams.align_if_empty()
                 monitor.tick(now())
                 async with lock:
                     await flush(monitor, path)
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(IDLE_POLL)
 
         loop = asyncio.get_running_loop()
         loop.add_reader(receiver, collect)
@@ -128,10 +163,16 @@ async def lifespan(app):
             await control.wait_closed()
             CONTROL.unlink(missing_ok=True)
             await task
-            collect()
-            monitor.close()
+            if lease:
+                await datagrams.finish_group(monitor, now)
+                monitor.tick(now())
+                tail = partial.seal(monitor)
+            else:
+                collect()
+                monitor.close()
             await flush(monitor, path)
-            SOCKET.unlink(missing_ok=True)
+            if lease and monitor.storage_ok:
+                lease.finish(tail)
 
 
 async def read(request):
@@ -152,7 +193,7 @@ async def read(request):
             media_type="text/plain",
             headers=HEADERS,
         )
-    snapshot = monitor.snapshot(now())
+    snapshot = monitor.snapshot(request.app.state.clock())
     if request.url.path == "/snapshot.json":
         return Response(
             snapshot.model_dump_json(),

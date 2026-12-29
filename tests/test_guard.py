@@ -19,12 +19,11 @@ CATALOG = PREFIX + b"catalog|200|1|0.002"
 ENABLED = PREFIX + b"guardon|200|1|0.003"
 
 
-def test_policy_clock_and_isolation_in_javascript():
+@pytest.mark.parametrize("module", ["export_guard.mjs", "handoff.mjs"])
+def test_policy_clock_and_isolation_in_javascript(module):
     if not (node := shutil.which("node")):
         pytest.skip("Optional Node.js test. Docker traffic-test also checks the deployed module.")
-    subprocess.run(
-        [node, str(Path(__file__).with_name("export_guard.mjs"))], check=True, timeout=10
-    )
+    subprocess.run([node, str(Path(__file__).with_name(module))], check=True, timeout=10)
 
 
 @pytest.mark.parametrize("scope", [SCOPE, ONION_SCOPE])

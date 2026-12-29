@@ -53,6 +53,36 @@ def test_missing_arrival_falls_back_to_read_clock_for_whole_group(missing):
     assert feed(m, 2, queued=True).values.values["pace"] == pytest.approx(100)
 
 
+@pytest.mark.parametrize(
+    "scope", [SCOPE, ONION_SCOPE, "edge.web." + "a" * 64, "edge.onion." + "b" * 64]
+)
+def test_progress_tracks_acceptance_recovery_and_a_real_interruption(scope):
+    from panicless.stream.report import dashboard
+
+    m = Monitor(State(scope=scope), 0)
+    for i in range(1, 6):
+        feed(m, i, spacing=1 if i == 1 else 10)
+    s = m.snapshot(5.2)
+    assert s.state.excluded == s.warmup_remaining == 1 and not s.timing_only
+    assert "Осталось принять групп — 1" in dashboard(s)
+    assert feed(m, 6).phase == "ready" and not m.snapshot(6.2).warmup_remaining
+    assert feed(m, 7, spacing=1).phase == "watch"
+    assert feed(m, 8, spacing=1).phase == "alert"
+    s = m.snapshot(8.2)
+    assert s.recovery_remaining == 2 and s.timing_only and s.state.alerts == 1
+    assert s.timing_signal == "pace" and "Вырос темп запросов." in dashboard(s)
+    assert feed(m, 9).phase == "recovering" and m.snapshot(9.2).recovery_remaining == 1
+    assert feed(m, 10, spacing=1).phase == "alert"
+    assert m.snapshot(10.2).recovery_remaining == 2 and m.state.alerts == 1
+    assert feed(m, 11).phase == "recovering"
+    restart = Monitor.for_datagrams(m.state.model_copy(deep=True), 11.3)
+    assert restart.snapshot(11.4).recovery_remaining == 2
+    assert feed(restart, 12).phase == "recovering"
+    assert feed(restart, 13).phase == "recovered"
+    assert not restart.snapshot(13.2).recovery_remaining
+    assert restart.state.initial == restart.state.active and restart.state.gaps == 1
+
+
 def test_backwards_arrival_disqualifies_only_one_group():
     m = Monitor(State(scope=SCOPE), 0)
     assert feed(m, 1, queued=True, inverted=True).values.values["pace"] == 950

@@ -4,7 +4,7 @@ from html import escape
 
 from ..dashboard import ROLE, STYLES, focus, form, hidden, render_item
 from ..page import page
-from ..stream.report import stamp
+from ..stream.report import stamp, timing_message
 from .discovery import REASONS
 from .rollout import decision
 from .watch import MESSAGES
@@ -105,6 +105,21 @@ def stats(item, demo):
         )
     )
     alerts = ""
+    progress = ""
+    if p := item.progress:
+        progress = (
+            f" · в текущей группе {p.partial} · вне групп {p.discarded}"
+            f" · исключено полных групп {p.excluded}"
+        )
+        if p.warmup_remaining:
+            progress += f" · до эталона нужно групп {p.warmup_remaining}"
+        if p.timing_only:
+            alerts += f'<p class="meta">{timing_message(p.timing_signal)}</p>'
+        if p.recovery_remaining:
+            alerts += (
+                f'<p class="meta">До закрытия тревоги нужно спокойных групп подряд — '
+                f"{p.recovery_remaining}.</p>"
+            )
     if item.open_alert:
         alerts += '<p class="gap">Есть отклонение трафика. Сверьте его с изменениями в сервисе.</p>'
     if item.conflicts:
@@ -116,7 +131,7 @@ def stats(item, demo):
 <div><dt>Запросы</dt><dd>{item.requests}</dd></div>
 <div><dt>Автопаузы</dt><dd>{item.pauses}</dd></div>
 <div><dt>Тревоги</dt><dd>{item.alerts}</dd></div>
-</dl><p class="meta">С начала профиля · групп {item.groups}</p>
+</dl><p class="meta">С начала профиля · групп {item.groups}{progress}</p>
 <details><summary>Что ограничено</summary>
 <p>Ответы 429 во время паузы</p><p>{details}</p>
 <p>За последнюю минуту поступило запросов — {item.minute}. Отказы приложения — {item.rejected}.
@@ -226,7 +241,7 @@ def plan(proposal, csrf, sid, demo):
     return f"""<div class="plan" id="operation"><span class="meta">Предпросмотр ·
 {proposal.ingress.capitalize()}</span>
 <h2>{MODES[proposal.previous]} → {MODES[target]}</h2><p>{intro}</p>{changes}
-<p class="meta">При смене режима возможен короткий перерыв. Предложение действует две минуты.
+<p class="meta">Новый режим начнёт отсчёт пауз заново. Предложение действует две минуты.
 Новая выборка или переключение выпуска могут потребовать ещё одного сравнения.</p>
 {confirm}</div>"""
 

@@ -18,6 +18,45 @@ from examples.myshop.live.runner import import_release, parse_result
 from panicless.stack.settings import encode
 
 
+@pytest.mark.parametrize(
+    "extra", [{"mismatch": {}}, {"mismatch": None}, {"stage": "в работе"}, {"exit": False}, {}]
+)
+def test_web_evidence_rejects_an_unfinished_learning_step(monkeypatch, extra):
+    stream = dict(
+        stage="готово",
+        exit=0,
+        offline=dict(catalog=200, controls=[200, 403, 200]),
+        guard_offline=[403, 403, 403, 429],
+        orders_offline=dict(
+            invalid=[422] * 3 + [429],
+            missing=[404] * 3 + [429],
+            stale=[401] * 3 + [429],
+            guests=[401] * 4,
+        ),
+    )
+    stream.update(extra)
+    evidence = {
+        "traffic-test/traffic-test.json": stream,
+        "defense/summary.json": {
+            "A": dict(app_exit=0),
+            "B": dict(app_exit=1, report=dict(waf="verified", violations=1)),
+            "C": dict(app_exit=0),
+        },
+    }
+    reader = SimpleNamespace(json=evidence.__getitem__)
+    info = dict(
+        loopback=dict(
+            before=1, after=1, status=403, decision="deny", upstream="", policy="shop-control-v1"
+        )
+    )
+    monkeypatch.setattr(validation, "path", lambda *_: {"web": "checked"})
+    if extra:
+        with pytest.raises(ValueError):
+            validation.defense(reader, info)
+    else:
+        assert validation.defense(reader, info)["role_error_detected"]
+
+
 class Reader:
     def __init__(self, root):
         self.root = root
@@ -452,6 +491,7 @@ def maintained(tmp_path, monkeypatch, request):
         "warm",
         "cold",
         "mixed",
+        "implicit",
         "guard",
         "session",
         "open_alert",
@@ -495,7 +535,9 @@ def test_m10_reconciles_every_step(maintained, change):
     elif change == "cold":
         data["refresh"]["fresh_session_verified"] = False
     elif change == "mixed":
-        data["refresh"]["incompatible_rollback_rejected"] = False
+        data["refresh"]["cold_rollback"] = "skipped"
+    elif change == "implicit":
+        data["refresh"]["implicit_rebind_rejected"] = False
     elif change == "guard":
         data["refresh"]["legacy_guard_verified"] = False
     elif change == "session":

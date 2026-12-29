@@ -121,3 +121,55 @@ def test_combined_run_retains_only_the_available_evidence(tmp_path, monkeypatch,
     assert saved["transport"][lost]["status"] == "unavailable"
     assert saved["transport"][kept]["status"] == "passed"
     assert "private-example" not in (tmp_path / "both/C/report.html").read_text()
+
+
+@pytest.mark.parametrize("reason", ["pace", "latency", "both"])
+def test_partial_onion_recovery_keeps_shop_and_waf_checks(tmp_path, monkeypatch, capsys, reason):
+    """Only simulate the disposable command. Exercise the real evidence and CLI paths."""
+    from types import SimpleNamespace
+
+    from examples.myshop.live import __main__ as command
+    from examples.myshop.live import private_lab
+
+    operations, records = observations()
+    failure = dict(
+        stage="recognition",
+        cause="timing",
+        groups=13,
+        timing=dict(pace=0, latency=0, both=0) | {reason: 6},
+    )
+    shop = dict(build="C", ingress="onion")
+    checks = []
+    for role, verdict, status in [("viewer", "deny", 403), ("manager", "allow", 200)]:
+        row = dict(role=role, decision=verdict, id=uuid4().hex)
+        checks.append(row | dict(audit=row | shop, status=status))
+    result = dict(application=shop | dict(checks=checks), measurements=operations, traffic=failure)
+    executions = []
+
+    def invoke(args, **kw):
+        if "transport" in args:
+            executions.append("traffic")
+            data = json.dumps(result)
+        elif "exec" in args:
+            executions.append("waf")
+            data = "\n".join(map(json.dumps, records))
+        else:
+            executions.append("stop" if "down" in args else "start")
+            data = ""
+        return SimpleNamespace(returncode=0, stdout=data)
+
+    monkeypatch.setattr(private_lab.subprocess, "run", invoke)
+    target = tmp_path / "local"
+    assert command.run("traffic-onion", target) == 2
+    assert executions == ["start", "traffic", "waf", "stop"]
+    assert json.loads((target / "incomplete.json").read_bytes()) == failure
+    assert not list(target.glob("onion-traffic.*"))
+    summary = json.loads((target / "C/report.json").read_bytes())
+    assert summary["passed"] == 2 and not summary["missing"] and not summary["violations"]
+    assert summary["transport"]["onion"]["status"] == "passed"
+    text = capsys.readouterr().out
+    assert "recognition · timing · групп 13" in text
+    assert {"pace": "темп запросов, — 6", "latency": "(p90) — 6", "both": "Оба показателя — 6"}[
+        reason
+    ] in text
+    assert all(x["id"] not in text for x in operations + checks)

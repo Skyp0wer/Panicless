@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 PERMANENT = "panicless-myshop"
 PROJECT = re.compile(r"panicless-(?:onion|defense|stream)-[0-9a-f]{12}")
+LAB_ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError)
 LIVE = ContextVar("panicless-acceptance", default=None)
 FORMATS = {
     ("compose.yaml",): {"shop", "lab", "observer", "waf"},
@@ -54,6 +55,10 @@ FIXTURES = {
 }
 
 
+class CommandFailed(OSError):
+    """The local process exited unsuccessfully. Never include captured output."""
+
+
 def environment():
     return LIVE.get().env if LIVE.get() else None
 
@@ -83,12 +88,12 @@ def run(argv, *, timeout=120, required=True):
         timeout=timeout,
     )
     if required and proc.returncode:
-        raise OSError("Local acceptance command failed")
+        raise CommandFailed("Local acceptance command failed")
     return proc
 
 
 class Lab:
-    def __init__(self, path):
+    def __init__(self, path, *, transport_only=False):
         self.path = path
         self.project = "panicless-qa-" + uuid4().hex[:16]
         self.env = {
@@ -101,6 +106,7 @@ class Lab:
         self.ports = {}
         self.files = {}
         self.built = set()
+        self.transport_only = transport_only
 
     def tag(self, role):
         return self.project + ":" + role
@@ -220,12 +226,15 @@ class Lab:
         return run([*base, *args], **kw)
 
     def start(self, *, tor, measure):
+        transport_only = self.transport_only
+        if transport_only and (not tor or measure):
+            raise ValueError("Only a dedicated Tor client may skip the main lab")
         endpoint = self.env.get("DOCKER_HOST", "unix:///")
         if not endpoint.startswith("unix:///") or not run(
             ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]
         ).stdout.strip().startswith("unix:///"):
             raise ValueError("Local Docker only")
-        roles = {"shop", "observer", "waf"}
+        roles = {"shop"} if transport_only else {"shop", "observer", "waf"}
         if tor:
             roles.add("transport")
         if measure:
@@ -241,12 +250,14 @@ class Lab:
             raise ValueError("Unknown Docker Engine version") from exc
         self.command(self.project, ["-f", str(HERE / "compose.yaml")])
         self.built = roles
-        self.main("build", "shop", "observer", "waf", timeout=1200)
+        self.main("build", "shop", *([] if transport_only else ["observer", "waf"]), timeout=1200)
         if tor:
             base = self.command(
                 "panicless-onion-" + uuid4().hex[:12], ["-f", str(HERE / "onion/compose.yaml")]
             )
             run([*base, "build", "transport"], timeout=1200)
+        if transport_only:
+            return
         if measure:
             run(
                 [
@@ -279,7 +290,8 @@ class Lab:
     def stop(self):
         if not self.built:
             return
-        self.main("down", "--volumes", "--timeout", "5")
+        if not self.transport_only:
+            self.main("down", "--volumes", "--timeout", "5")
         for role in sorted(self.built):
             tag = self.tag(role)
             label = run(
@@ -300,11 +312,11 @@ class Lab:
 
 
 @contextmanager
-def disposable(*, tor=False, measure=False):
+def disposable(*, tor=False, measure=False, transport_only=False):
     if LIVE.get():
         raise ValueError("Nested lab")
     with TemporaryDirectory(prefix="panicless-qa-") as directory:
-        lab = Lab(Path(directory))
+        lab = Lab(Path(directory), transport_only=transport_only)
         token = LIVE.set(lab)
         try:
             lab.start(tor=tor, measure=measure)
@@ -321,7 +333,7 @@ def execute(task, *, tor=False, measure=False):
     try:
         with disposable(tor=tor, measure=measure):
             return task()
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+    except LAB_ERRORS:
         print(
             "Не удалось выполнить проверку на отдельном стенде Docker. "
             "Проверьте доступность Docker, свободное место и завершение очистки.",

@@ -143,9 +143,9 @@ def test_ordinary_visits_never_fall_back_to_existing_shop(stage, monkeypatch, tm
     monkeypatch.setattr(ordinary, "reference", lambda: pytest.fail("Unexpected Docker access"))
     with pytest.raises(ValueError):
         if stage == "run":
-            ordinary.run(ordinary.initial(1), tmp_path / "unexpected.json")
+            ordinary.run(ordinary.initial(1), tmp_path / "unexpected.json", ordinary.Progress())
         else:
-            ordinary.batch({})
+            ordinary.batch({}, ordinary.Progress())
     assert not list(tmp_path.iterdir())
 
 
@@ -158,7 +158,7 @@ def test_first_failed_batch_is_not_retried(monkeypatch, tmp_path, issue):
     file = tmp_path / "report.json"
     runs = []
 
-    def batch(_):
+    def batch(_, _progress):
         runs.append(1)
         if len(runs) > 2:
             pytest.fail("Unexpected retry")
@@ -168,10 +168,10 @@ def test_first_failed_batch_is_not_retried(monkeypatch, tmp_path, issue):
 
     monkeypatch.setattr(ordinary, "batch", batch)
     if issue == "early":
-        assert ordinary.run(ordinary.initial(30), file) == 1
+        assert ordinary.run(ordinary.initial(30), file, ordinary.Progress()) == 1
     else:
         with pytest.raises(ValueError):
-            ordinary.run(ordinary.initial(30), file)
+            ordinary.run(ordinary.initial(30), file, ordinary.Progress())
     data = json.loads(file.read_text())
     assert len(runs) == 2 and not data["ok"] and not data["complete"]
     assert data["total"]["unexpected"] == (0 if issue == "incomplete" else 3)
@@ -258,7 +258,7 @@ def test_true_only_after_cleanup(tmp_path, monkeypatch, stage):
     monkeypatch.setattr(ordinary, "ROOT", tmp_path)
     monkeypatch.setattr(ordinary, "reference", lambda: {})
     monkeypatch.setattr(
-        ordinary, "batch", lambda _expected: reconcile(*receipts(stage == "refusal"))
+        ordinary, "batch", lambda _expected, _progress: reconcile(*receipts(stage == "refusal"))
     )
     monkeypatch.setattr("sys.argv", ["ordinary"])
     calls = []
@@ -276,3 +276,166 @@ def test_true_only_after_cleanup(tmp_path, monkeypatch, stage):
     result = json.loads(file.read_text())
     assert result["ok"] == (stage == "ok") and result["complete"] == (stage in {"ok", "refusal"})
     assert calls == ["launch", "stop"] and "private-error" not in file.read_text()
+
+
+def command_output():
+    raw, traces, records = receipts()
+    return {
+        "ordinary": json.dumps(raw),
+        "trace": "\n".join(map(json.dumps, traces)),
+        "audit": "\n".join(map(json.dumps, records)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("stage", "kind"),
+    [
+        ("lab_start", "io"),
+        ("baseline", "invalid"),
+        ("shop_start", "command"),
+        ("visits", "timeout"),
+        ("visits", "io"),
+        ("visits", "command"),
+        ("policy", "invalid"),
+        ("trace", "timeout"),
+        ("audit", "io"),
+        ("reconcile", "invalid"),
+        ("shop_stop", "io"),
+        ("checkpoint", "io"),
+        ("baseline_after", "invalid"),
+        ("lab_stop", "timeout"),
+    ],
+)
+def test_incomplete_ordinary_reports_only_safe_stage_and_no_retry(
+    tmp_path, monkeypatch, capsys, stage, kind
+):
+    """Distinguish a long process, bad evidence and a lab shutdown problem."""
+    import subprocess
+    from contextlib import contextmanager
+
+    private = "private-order-and-cookie"
+    attempts = []
+    references = []
+
+    def stop_here(name):
+        if name != stage:
+            return
+        if kind == "timeout":
+            raise subprocess.TimeoutExpired(private, 140, output=private, stderr=private)
+        if kind == "command":
+            raise subprocess.CalledProcessError(1, private, output=private, stderr=private)
+        if kind == "io":
+            raise OSError(private)
+        raise ValueError(private)
+
+    save = ordinary.save_file
+    interrupted = False
+
+    def write(*args, **kwargs):
+        nonlocal interrupted
+        if not kwargs.get("create") and not interrupted:
+            interrupted = True
+            stop_here("checkpoint")
+        return save(*args, **kwargs)
+
+    def reference():
+        stop_here("baseline_after" if references else "baseline")
+        references.append(1)
+        return {}
+
+    @contextmanager
+    def shop():
+        stop_here("shop_start")
+        output = command_output()
+
+        def command(*args):
+            name = args[-1].split(".")[-1]
+            if name == "ordinary":
+                name = "visits"
+                attempts.append(1)
+            if name == stage and kind == "command":
+                return SimpleNamespace(returncode=2, stdout=private, stderr=private)
+            stop_here(name)
+            content = output[args[-1].split(".")[-1]]
+            if stage == "reconcile" and name == "audit":
+                content = private
+            return SimpleNamespace(returncode=0, stdout=content)
+
+        try:
+            yield command
+        finally:
+            stop_here("shop_stop")
+
+    monkeypatch.setattr(ordinary, "VISITS", 2)
+    monkeypatch.setattr(ordinary, "ROOT", tmp_path)
+    monkeypatch.setattr("sys.argv", ["ordinary"])
+    monkeypatch.setattr(ordinary.isolated.Lab, "start", lambda *a, **kw: stop_here("lab_start"))
+    monkeypatch.setattr(ordinary.isolated.Lab, "stop", lambda *_: stop_here("lab_stop"))
+    monkeypatch.setattr(ordinary, "temporary_shop", shop)
+    monkeypatch.setattr(ordinary, "reference", reference)
+    monkeypatch.setattr(ordinary, "save_file", write)
+    monkeypatch.setattr(ordinary, "snapshot", lambda *_a, **_k: stop_here("policy") or {})
+    assert ordinary.main() == 2
+    (file,) = tmp_path.rglob("ordinary.json")
+    saved = json.loads(file.read_text())
+    output = capsys.readouterr()
+    assert not saved["ok"] and not saved["complete"]
+    assert private not in file.read_text() + output.out + output.err
+    inside = stage not in ("lab_start", "baseline", "baseline_after", "lab_stop")
+    assert len(attempts) == (0 if stage in ("lab_start", "baseline", "shop_start") else 1)
+    assert len(saved["batches"]) == int(stage in ("baseline_after", "lab_stop", "checkpoint"))
+    assert saved["failure"] == dict(stage=stage, kind=kind, batch=1 if inside else None)
+    assert stage in output.err and kind in output.err
+
+
+def test_failed_cleanup_cannot_hide_a_later_unconfirmed_purchase(monkeypatch, tmp_path, capsys):
+    import subprocess
+    from contextlib import contextmanager
+
+    runs = []
+    stopped = []
+
+    @contextmanager
+    def shop():
+        runs.append(len(runs) + 1)
+        if len(runs) == 1:
+            output = command_output()
+
+            def ok(*args):
+                content = output[args[-1].split(".")[-1]]
+                return SimpleNamespace(returncode=0, stdout=content)
+
+            yield ok
+            return
+
+        def fail(*_args):
+            raise subprocess.TimeoutExpired("private-customer-diagnostic", 140)
+
+        try:
+            yield fail
+        finally:
+            stopped.append("shop")
+            raise OSError("private-customer-diagnostic")
+
+    def stop_lab(*_args):
+        stopped.append("lab")
+        raise OSError("private-customer-diagnostic")
+
+    monkeypatch.setattr(ordinary, "VISITS", 2)
+    monkeypatch.setattr(ordinary, "ROOT", tmp_path)
+    monkeypatch.setattr("sys.argv", ["ordinary", "--extended"])
+    monkeypatch.setattr(ordinary.isolated.Lab, "start", lambda *a, **kw: None)
+    monkeypatch.setattr(ordinary.isolated.Lab, "stop", stop_lab)
+    monkeypatch.setattr(ordinary, "temporary_shop", shop)
+    monkeypatch.setattr(ordinary, "reference", lambda: {})
+    monkeypatch.setattr(ordinary, "snapshot", lambda *_a, **_k: {})
+    assert ordinary.main() == 2
+    (file,) = tmp_path.rglob("ordinary.json")
+    saved = json.loads(file.read_text())
+    output = capsys.readouterr()
+    assert not saved["ok"] and not saved["complete"]
+    assert "private-customer-diagnostic" not in file.read_text() + output.out + output.err
+    assert stopped == ["shop", "lab"] and runs == [1, 2]
+    assert saved["total"]["complete_visits"] == 2 and len(saved["batches"]) == 1
+    assert saved["failure"] == dict(stage="visits", kind="timeout", batch=2)
+    assert "серия 2" in output.err

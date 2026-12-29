@@ -27,7 +27,7 @@ from panicless.stack.settings import SetupError, encode, fingerprint, save_file
 META = tomllib.loads((ROOT / "pyproject.toml").read_text())
 VERSION = META["project"]["version"]
 PREFIX = "panicless_release_core-" + VERSION
-BASELINES = {"0.1.0.dev8", "0.1.1rc1", "0.1.1rc2"}
+BASELINES = {"0.1.0.dev8", "0.1.1rc1", "0.1.1rc2", "0.1.1rc3"}
 
 
 def check_metadata(raw: bytes):

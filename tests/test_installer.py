@@ -11,6 +11,7 @@ import pytest
 
 from panicless.__main__ import main
 from panicless.stack import health
+from panicless.stack.adapters import nginx
 from panicless.stack.bundle import contexts, tag
 from panicless.stack.compose import Deployment
 from panicless.stack.engine import Engine, activate, receipt
@@ -40,9 +41,102 @@ def site(tmp_path):
     return Site(p)
 
 
-def runtime(config):
+def runtime(config, *, legacy=False):
     hashes = {k: tag(v) for k, v in contexts(config).items()}
+    if legacy:
+        del hashes["relay"]
     return Deployment(config=config, builds=hashes, images=hashes)
+
+
+@pytest.mark.parametrize("side", ["web", "onion"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_proxy_keepalive_uses_verified_stable_entrance(site, monkeypatch, capsys, side, shared):
+    monkeypatch.chdir(site.path.parent)
+    ports = {"web": 30111, "onion": 30222}
+    selected = runtime(site.config)
+    monkeypatch.setattr("panicless.stack.cli.receipt", lambda _: selected)
+    monkeypatch.setattr(Engine, "connect", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        Engine, "ports", lambda self, d, key: {"gateway": ports[key], "observer": 31000}
+    )
+    argv = ["panicless", "proxy", "--ingress", side, "--keepalive"]
+    if shared:
+        argv.append("--shared-network-namespace")
+
+    def emit():
+        monkeypatch.setattr(sys, "argv", [*argv, "--json"])
+        assert main() == 0
+        return json.loads(capsys.readouterr().out)
+
+    first = emit()
+    block, location = first["upstream"], first["nginx"]
+    assert block.count("upstream ") == 1 and block.count("server ") == 1
+    family = block.split("upstream ", 1)[1].split()[0]
+    assert family.startswith("panicless_" + side + "_") and site.config.instance not in family
+    assert f"server 127.0.0.1:{8080 if shared else ports[side]};" in block
+    assert "keepalive 8;" in block and "keepalive_time 2s;" in block
+    assert "keepalive_timeout 1s;" in block and "keepalive_requests 16;" in block
+    assert f"proxy_pass http://{family};" in location
+    assert "proxy_http_version 1.1;" in location and 'proxy_set_header Connection "";' in location
+    assert "proxy_next_upstream off;" in location and "proxy_cache off;" in location
+    for field in ("X-Forwarded-For", "X-Real-IP", "Forwarded", "Upgrade"):
+        assert f'proxy_set_header {field} "";' in location
+    assert "31000" not in location and ":31000;" not in block
+    assert first["dynamic_port"] is (not shared)
+    if shared:
+        assert first["network_service"] == "relay-" + side
+        assert first["network_service"] in selected.spec(site)["services"]
+    else:
+        assert "network_service" not in first
+    selected = selected.model_copy(update={"alternates": [side]})
+    assert selected.gateway(side) == "alternate-" + side and first == emit()
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 0
+    shown = capsys.readouterr().out
+    assert shown.count(block) == shown.count(location) == 1 and shown.index(block) < shown.index(
+        location
+    )
+    if shared:
+        assert "relay-" + side in shown
+    ports[side] += 1
+    another = emit()
+    assert (another == first) is shared
+    assert (family in another["nginx"]) is shared
+
+
+@pytest.mark.parametrize("side", ["web", "onion"])
+def test_proxy_pool_requires_stable_entry_and_current_port(site, monkeypatch, side):
+    engine = Engine(site)
+    monkeypatch.setattr(engine, "ports", lambda *_: {"gateway": 30001})
+    legacy = runtime(site.config, legacy=True)
+    old = nginx(engine, legacy, side, shared=True)
+    assert "upstream" not in old and old["network_service"] == "gateway-" + side
+    assert "proxy_pass http://127.0.0.1:8080;" in old["nginx"]
+    with pytest.raises(SetupError, match="постоянн"):
+        nginx(engine, legacy, side, keepalive=True)
+    current = runtime(site.config)
+    host = nginx(engine, current, side, keepalive=True)
+    container = nginx(engine, current, side, keepalive=True, shared=True)
+    assert host["nginx"] != container["nginx"]
+    monkeypatch.setattr(engine, "ports", lambda *_: {"observer": 30001})
+    with pytest.raises(SetupError, match="Вход"):
+        nginx(engine, current, side, shared=True, keepalive=True)
+    with pytest.raises(SetupError):
+        nginx(engine, current, "other", keepalive=True)
+
+
+def test_two_shops_never_share_a_named_pool(site, monkeypatch):
+    engine = Engine(site)
+    monkeypatch.setattr(engine, "ports", lambda *_: {"gateway": 30200})
+    same = site.config
+    first = nginx(engine, runtime(same), "web", keepalive=True)
+    revised = same.model_copy(update={"instance": "0" * 32})
+    monkeypatch.setattr(engine.site, "config", revised)
+    second = nginx(engine, runtime(revised), "web", keepalive=True)
+    assert first["upstream"] != second["upstream"]
+    assert first["nginx"] != second["nginx"]
+    with pytest.raises(SetupError):
+        nginx(engine, runtime(same), "web", keepalive=True)
 
 
 def test_cli_is_local_private_and_idempotent(tmp_path, monkeypatch, capsys):
@@ -136,7 +230,20 @@ def test_isolated_projects_and_bindings(site, tmp_path):
     assert config.scope("web") != config.scope("onion")
     assert config.scope("web") != config.model_copy(update={"environment": "prod"}).scope("web")
     spec = runtime(config).spec(site)
-    assert len(spec["services"]) == 6 and len(spec["volumes"]) == 4
+    assert len(spec["services"]) == 8 and len(spec["volumes"]) == 8
+    for side in ("web", "onion"):
+        service = spec["services"]
+        relay = service["relay-" + side]
+        gate = service["gateway-" + side]
+        observer = service["observer-" + side]
+        assert "ports" not in gate and len(relay["ports"]) == 1
+        assert relay["networks"] == ["monitor"] and relay["read_only"]
+        assert relay["sysctls"]["net.unix.max_dgram_qlen"] == 512
+        assert service["observer-" + side]["stop_grace_period"] == "15s"
+        assert all(m["read_only"] for m in relay["volumes"][1:])
+        assert gate["volumes"][0]["read_only"] and observer["volumes"][0]["read_only"]
+        assert not any("profile-" in str(m) for m in relay["volumes"])
+        assert "depends_on" not in relay
     for name, value in spec["services"].items():
         assert value["cap_drop"] == ["ALL"]
         assert all(p.startswith("127.0.0.1:") for p in value.get("ports", []))
@@ -155,6 +262,26 @@ def test_isolated_projects_and_bindings(site, tmp_path):
     assert spec["services"]["app-onion"]["environment"]["MYSHOP_INGRESS"] == "onion"
 
 
+@pytest.mark.parametrize("with_example", [True, False])
+def test_keepalive_grace_belongs_to_the_image_on_both_lanes(site, with_example):
+    config = site.config
+    if not with_example:
+        config = config.model_copy(
+            update={"application": Origin(upstream="http://api:9000", network="owned")}
+        )
+    current = runtime(config)
+    recipe = contexts(config)["gateway"]["Dockerfile"]
+    assert b"ENV KEEPALIVE_TIMEOUT=3s\n" in recipe
+    assert b"keepalive_time 4s;" in recipe
+    assert b"keepalive_requests 32;" in recipe
+    for side in ("web", "onion"):
+        other = current.model_copy(update={"alternates": [side]})
+        assert other.gateway(side) != current.gateway(side)
+        for deployment in (current, other, runtime(config, legacy=True)):
+            row = deployment.spec(site)["services"][deployment.gateway(side)]
+            assert "KEEPALIVE_TIMEOUT" not in row["environment"]
+
+
 @pytest.mark.parametrize("host", [False, True])
 def test_origin_has_no_demo_or_secret_mount(site, host):
     app = Origin(
@@ -162,11 +289,12 @@ def test_origin_has_no_demo_or_secret_mount(site, host):
         network=None if host else "owned",
     )
     config = site.config.model_copy(update={"application": app})
-    assert set(contexts(config)) == {"gateway", "observer"}
+    assert set(contexts(config)) == {"gateway", "observer", "relay"}
     assert set(contexts(config)["gateway"]) == {
         "Dockerfile",
         "export.js",
         "controller.js",
+        "handoff.js",
         "logging.conf.template",
         "cors.conf.template",
         "controls.conf",
@@ -220,7 +348,7 @@ def test_offline_never_builds(site, monkeypatch):
 
 def test_ports_require_owned_image_and_loopback(site, monkeypatch):
     e = Engine(site)
-    d = runtime(site.config)
+    d = runtime(site.config, legacy=True)
     monkeypatch.setattr(
         e, "invoke", lambda _d, *a, **_k: "a" * 64 if a[-1] == "gateway-web" else ""
     )
@@ -238,8 +366,8 @@ def test_ports_require_owned_image_and_loopback(site, monkeypatch):
 
 def test_failed_change_keeps_old_receipt_and_reactivates(site, monkeypatch):
     e = Engine(site)
-    a = runtime(site.config)
-    b = runtime(site.config.model_copy(update={"environment": "next"}))
+    a = runtime(site.config, legacy=True)
+    b = runtime(site.config.model_copy(update={"environment": "next"}), legacy=True)
     calls = []
 
     def invoke(d, *args, **kw):
@@ -321,9 +449,13 @@ def test_no_false_doctor_confirmation(site, monkeypatch, missing):
         assert not result["application"]
     if result["ok"]:
         assert result["learning"] == "warming"
+        assert result["warmup_remaining"] == 5 and not result["excluded"]
+        assert result["requests"] == 20 * result["groups"] + result["discarded"] + result["partial"]
+        assert not result["recovery_remaining"] and not result["timing_only"]
+        assert result["timing_signal"] is None
 
 
-@pytest.mark.parametrize("role", ["app", "observer", "gateway"])
+@pytest.mark.parametrize("role", ["app", "observer", "gateway", "relay"])
 @pytest.mark.parametrize("mask", [0o077, 0o027, 0o002])
 def test_unprivileged_images_receive_readable_distribution_only(site, role, mask, monkeypatch):
     context = contexts(site.config)[role]
@@ -385,7 +517,7 @@ def test_unprivileged_images_receive_readable_distribution_only(site, role, mask
 def test_doctor_only_uses_the_configured_endpoint(site, monkeypatch, role, inner, assigned, case):
     site.config.listeners["onion"] = Listener(port=40231, panel_port=40232)
     e = Engine(site)
-    d = runtime(site.config)
+    d = runtime(site.config, legacy=True)
     service = role + "-onion"
     monkeypatch.setattr(e, "invoke", lambda _d, *a, **_k: "a" * 64 if a[-1] == service else "")
     match = d.spec(site)["services"][service]["labels"]["io.panicless.settings"]
@@ -429,3 +561,84 @@ def test_doctor_pulse_is_a_bounded_decimal(site, monkeypatch, count):
     else:
         with pytest.raises(ValueError):
             health.snapshot(40231)
+
+
+def test_only_shopper_sockets_count_during_cutover(site):
+    gateway = contexts(site.config)["gateway"]
+    compiled = gateway["Dockerfile"]
+    logging = gateway["logging.conf.template"]
+    for sock in (b"drain", b"check"):
+        assert b"listen unix:/run/slot/" + sock + b".sock;" in compiled
+    assert b"keepalive_timeout 0;" in compiled
+    for sock in (b"drain", b"traffic"):
+        assert b'"unix:/run/slot/' + sock + b'.sock" 1;' in logging
+    for sock in (b"probe", b"check", b"transfer"):
+        assert b'"unix:/run/slot/' + sock + b'.sock" 1;' not in logging
+
+
+@pytest.mark.parametrize("ingress", ["web", "onion"])
+@pytest.mark.parametrize(
+    "metric, message",
+    [
+        ("pace", "Вырос темп запросов."),
+        ("latency", "Выросло время обработки у шлюза (p90)."),
+        ("both", "Выросли темп запросов и время обработки у шлюза (p90)."),
+        ("mixed", None),
+    ],
+)
+def test_clock_diagnosis_reaches_the_operator(site, monkeypatch, capsys, ingress, metric, message):
+    from panicless.stack.cli import print_result
+    from panicless.stream.report import dashboard
+
+    now = int(time.time())
+    m = Monitor(State(scope=site.config.scope(ingress)), now - 9)
+    head = b"<14>Jan  1 00:00:00 panicless: v2|"
+    for i in range(7):
+        shifted = i >= 5
+        rate = 0.001 if shifted and metric != "latency" else 0.02
+        duration = "0.250" if shifted and metric != "pace" else "0.012"
+        action = "session" if shifted and metric == "mixed" else "catalog"
+        for j in range(20):
+            serial = i * 20 + j + 1
+            rest = f"{action}|200|1|{duration}|{serial}".encode("ascii")
+            m.receive(head + rest, now - 8 + i + j * rate)
+    m.receive(head + b"pall|200|1|0.001|141", now)
+    snap = m.snapshot(now)
+    assert snap.state.open_alert and snap.recovery_remaining == 2 and snap.sequenced
+    assert snap.state.alerts == 1 and snap.state.active == snap.state.initial
+    assert snap.timing_signal == (metric if message else None)
+    if message:
+        assert message in dashboard(snap)
+    else:
+        assert not snap.timing_only and "Устойчивое отклонение" in dashboard(snap)
+    for attrs in [dict(interrupted=True), dict(mode="observe")]:
+        hidden = snap.model_copy(update=attrs)
+        assert not hidden.timing_only and hidden.timing_signal is None
+    samples = iter([10, 11, 12])
+    monkeypatch.setattr(health, "snapshot", lambda _: (next(samples), snap))
+
+    def fetch(port, path, nonce=None):
+        headers = {
+            "x-panicless-proxy": health.PROXY,
+            "x-content-type-options": "nosniff",
+            "x-panicless-upstream": "0" if nonce else "1",
+        }
+        if nonce:
+            return 403, headers | {"x-panicless-proof": nonce}, b""
+        return 200, headers, json.dumps({"build": "C", "ingress": ingress})
+
+    monkeypatch.setattr(health, "fetch", fetch)
+    for active, command in [(True, "doctor"), (False, "status")]:
+        item = health.examine(
+            site.config, ingress, dict(gateway=4040, observer=5050), active=active
+        )
+        assert item["events"] and item["ok"] and item["open_alert"]
+        assert item["timing_only"] == bool(message)
+        assert item["timing_signal"] == snap.timing_signal
+        print_result(dict(kind=command, ok=True, project="shop", listeners=[item]))
+        text = capsys.readouterr().out
+        assert "обычных групп подряд — 2" in text
+        if message:
+            assert message in text
+        else:
+            assert "темп запросов" not in text and "время обработки у шлюза" not in text

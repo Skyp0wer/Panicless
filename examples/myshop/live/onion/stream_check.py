@@ -2,6 +2,7 @@
 
 import json
 import time
+from http.client import HTTPException
 from pathlib import Path
 
 from check_shop import ONION, request, require
@@ -45,48 +46,90 @@ def recovery_cause(history):
     return "timing" if changes and changes <= {"latency", "pace"} else "mismatch"
 
 
+# New visits only. The observer retains every outcome, including outliers.
+LEARNING_LIMIT = 10
+RETURN_LIMIT = 6
+
+
+def verify_visit(state, n):
+    point = state["history"][-1]["values"]["values"]
+    require(point["catalog"] == n and point["session"] == 13 - n and point["home"] == 2)
+    require(all(point[k] == 1 for k in ("login", "checkout", "orders", "export", "logout")))
+    require(not any(point[k] for k in ("failed", "edge", "rejected", "other")))
+
+
 def exercise():
-    phases = []
     sampled = 0
+
+    def group(n):
+        nonlocal stage, sampled
+        stage = "visit"
+        visit(n, first=not sampled, ingress="onion")
+        stage = "delivery"
+        state = sample(sampled + 1)
+        sampled += 1
+        stage = "counts"
+        verify_visit(state, n)
+        return state
+
     try:
         stage = "source"
         require(ONION)
         require(Path("/proc/sys/net/unix/max_dgram_qlen").read_text().strip() == "512")
         prepare()
-        baseline = None
-        for index, n in enumerate([10] * 5 + [1, 1, 10, 10], 1):
-            stage = "visit"
-            visit(n, first=index == 1, ingress="onion")
-            stage = "delivery"
-            state = sample(index)
-            sampled = index
-            stage = "counts"
-            row = state["history"][-1]
-            point = row["values"]["values"]
-            require(point["catalog"] == n and point["session"] == 13 - n)
-            require(point["checkout"] == point["export"] == 1)
-            require(not any(point[k] for k in ("failed", "edge", "rejected", "other")))
+        for _ in range(LEARNING_LIMIT):
+            state = group(10)
             stage = "learning"
-            if index == 5:
-                baseline = state["active"]
-                # Five complete groups need not be five accepted groups. A timing
-                # outlier must stop this fixed trial, never seed a partial reference.
-                if baseline is None and any(r["phase"] == "outlier" for r in state["history"]):
-                    return {"stage": stage, "cause": "outlier", "groups": sampled}
-                require(baseline is not None and baseline["mean"]["values"]["catalog"] == 10)
-            if index >= 5:
-                require(state["active"] == state["initial"] == baseline)
+            require(not state["alerts"] and not state["open_alert"])
+            # The observer can retroactively exclude even the first visit. Read
+            # the revised history before taking the evidence out of the lab.
+            phases = [r["phase"] for r in state["history"]]
+            require(len(phases) == sampled and phases.count("outlier") == state["excluded"])
+            baseline = state["active"]
+            if baseline:
+                require(baseline == state["initial"] and baseline["groups"] == 5)
+                require(baseline["mean"]["values"]["catalog"] == 10)
+                require(phases[-1] == "ready" and sampled == 5 + state["excluded"])
+                break
+            require(set(phases) <= {"learning", "outlier"})
+            require(phases.count("learning") == len(state["candidates"]) < 5)
+        else:
+            return {"stage": stage, "cause": "outlier", "groups": sampled}
+
+        for phase in ("watch", "alert"):
+            state = group(1)
             stage = "recognition"
-            if index in (6, 7):
-                require({"catalog", "session"} <= {c["metric"] for c in row["changes"]})
-            if index == 9 and state["open_alert"]:
-                return {
-                    "stage": stage,
-                    "cause": recovery_cause(state["history"]),
-                    "groups": sampled,
-                }
-            require(state["open_alert"] == (index in (7, 8)))
+            row = state["history"][-1]
+            require({"catalog", "session"} <= {c["metric"] for c in row["changes"]})
+            require(row["phase"] == phase and state["open_alert"] == (phase == "alert"))
+            require(state["alerts"] == int(phase == "alert") and not row["learned"])
+            require(state["active"] == state["initial"] == baseline)
+            phases.append(phase)
+
+        # Only aggregate counts can leave the private network. An interrupted
+        # recovery remains incomplete even when the action mix looks normal.
+        timing = {"pace": 0, "latency": 0, "both": 0}
+        for _ in range(RETURN_LIMIT):
+            state = group(10)
+            stage = "recognition"
+            row = state["history"][-1]
+            require(state["active"] == state["initial"] == baseline)
+            require(state["alerts"] == 1 and not row["learned"])
+            require(state["excluded"] == sampled - 5)
+            if row["changes"]:
+                require(row["phase"] == "alert" and recovery_cause([row]) == "timing")
+                keys = {item["metric"] for item in row["changes"]}
+                timing["both" if len(keys) == 2 else keys.pop()] += 1
+            else:
+                expected = "recovered" if phases[-1] == "recovering" else "recovering"
+                require(row["phase"] == expected)
             phases.append(row["phase"])
+            require(state["open_alert"] == (row["phase"] != "recovered"))
+            if not state["open_alert"]:
+                break
+        else:
+            require(recovery_cause(state["history"]) == "timing")
+            return {"stage": stage, "cause": "timing", "groups": sampled, "timing": timing}
         stage = "guard"
         from safety import cooldown, guard_mode, order_cooldown
 
@@ -94,7 +137,8 @@ def exercise():
             not any(state[k] for k in ("paused_exports", "paused_order_reads", "paused_checkouts"))
         )
         result = cooldown()
-        after = sample(10)
+        after = sample(sampled + 1)
+        sampled += 1
         values = after["history"][-1]["values"]["values"]
         require(
             guard_mode() is True
@@ -103,12 +147,15 @@ def exercise():
             and after["paused_order_reads"] == after["paused_checkouts"] == 0
             and values["rejected"] == 6
             and not values["failed"]
-            and after["active"] == baseline
+            and after["active"] == after["initial"] == baseline
+            and after["alerts"] == 1
+            and not after["open_alert"]
             and not after["history"][-1]["learned"]
         )
         stage = "orders"
         orders = order_cooldown()
-        final = sample(11)
+        final = sample(sampled + 1)
+        sampled += 1
         values = final["history"][-1]["values"]["values"]
         require(
             guard_mode() is True
@@ -118,7 +165,9 @@ def exercise():
             and values["rejected"] == 9
             and values["orders"] == values["checkout"] == 7
             and not values["failed"]
-            and final["active"] == baseline
+            and final["active"] == final["initial"] == baseline
+            and final["alerts"] == 2
+            and final["open_alert"]
             and not final["history"][-1]["learned"]
         )
     except Exception as exc:
@@ -126,7 +175,7 @@ def exercise():
         cause = (
             "timeout"
             if isinstance(exc, TimeoutError)
-            else ("transport" if isinstance(exc, OSError) else "mismatch")
+            else ("transport" if isinstance(exc, (OSError, HTTPException)) else "mismatch")
         )
         return {"stage": stage, "cause": cause, "groups": sampled}
     return {
@@ -137,6 +186,7 @@ def exercise():
         "excluded": state["excluded"],
         "alerts": state["alerts"],
         "phases": phases,
+        **({"timing": timing} if any(timing.values()) else {}),
         "cooldown": result,
         "order_cooldown": orders,
         "total_requests": final["groups"] * 20,

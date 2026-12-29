@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 from io import StringIO
@@ -59,13 +59,47 @@ def request(path, *, cookie=None, payload=None, expected=(200,)):
     body = json.dumps(payload) if payload is not None else None
     with closing(connection()) as client:
         client.request("POST" if body else "GET", path, body, headers)
-        response = client.getresponse()
-        if not LAB:
-            require(response.headers.get("X-Panicless-Proxy") == "modsecurity-crs/4.32.0")
-        require("X-Panicless-Blocked-Operation" not in response.headers)
-        if response.status not in expected:
-            raise UnexpectedHTTP(path, payload is not None, response.status)
-        return response, response.read()
+        return _reply(client, path, payload is not None, expected)
+
+
+def _reply(client, path, post, expected):
+    response = client.getresponse()
+    if not LAB:
+        require(response.headers.get("X-Panicless-Proxy") == "modsecurity-crs/4.32.0")
+    require("X-Panicless-Blocked-Operation" not in response.headers)
+    if response.status not in expected:
+        raise UnexpectedHTTP(path, post, response.status)
+    return response, response.read()
+
+
+@contextmanager
+def public_reads(ingress):
+    """Reuse only an onion visit's anonymous connection. Never reopen or retry."""
+    if ingress == "web":
+        require(not ONION)
+        yield request
+        return
+    require(ingress == "onion" and ONION)
+    with closing(connection()) as client:
+        client.connect()
+        client.auto_open = False
+        held = client.sock
+        count = 0
+
+        def read_public(path):
+            nonlocal count
+            require(path in ("/", "/api/products", "/api/me") and count < 15)
+            if held is None or client.sock is not held:
+                raise ConnectionError("Lost anonymous connection")
+            client.request("GET", path)
+            response, body = _reply(client, path, False, (200,))
+            count += 1
+            if count < 15 and (response.will_close or client.sock is not held):
+                raise ConnectionError("Anonymous connection closed early")
+            return response, body
+
+        yield read_public
+        require(count == 15)
 
 
 def audit_entry(evidence_id, path=Path("/tmp/myshop-audit.jsonl")):

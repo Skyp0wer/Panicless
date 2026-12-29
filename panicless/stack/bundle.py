@@ -9,6 +9,7 @@ from .mode import declarations
 from .routes import CONTROL
 from .settings import Installation, SetupError
 
+CRS = "4.32.0"
 CORE = Path(__file__).resolve().parents[1]
 ASSETS = CORE / "data/gateway"
 if not ASSETS.is_dir():
@@ -83,6 +84,7 @@ def edge_config(config: Installation) -> bytes:
 error_log /dev/stderr crit;
 js_import protection from /etc/nginx/myshop-export.js;
 js_import controller from /etc/nginx/controller.js;
+js_import handoff from /etc/nginx/handoff.js;
 js_shared_dict_zone zone=pl_limits:2M timeout=30s evict;
 js_var $pl_mark "0.0.u.0";
 js_var $pl_would 0;
@@ -105,7 +107,7 @@ proxy_hide_header X-Panicless-Upstream;
 add_header X-Panicless-Upstream $application_response always;
 proxy_hide_header X-Content-Type-Options;
 add_header X-Content-Type-Options nosniff always;
-add_header X-Panicless-Proxy "modsecurity-crs/4.32.0" always;
+add_header X-Panicless-Proxy "modsecurity-crs/__CRS__" always;
 
 # A single harmless reserved test route. Only a local 403 can echo the nonce.
 map "$request_method:$uri:$status:$upstream_status:$http_x_panicless_operation" $verified {
@@ -126,8 +128,15 @@ map "$category:$myshop_paused" $event {
     "orders:1" listwait;
     "checkout:1" cartwait;
 }
+# Only the stable listener has this data path. Local and preflight probes
+# cannot interleave with traffic or advance its serial.
+map $server_addr $from_listener {
+    default 0;
+    "unix:/run/slot/traffic.sock" 1;
+    "unix:/run/slot/drain.sock" 1;
+}
 map $category $send_event {
-    default 1;
+    default $from_listener;
     skip 0;
 }
 map $upstream_status $application_response {
@@ -138,20 +147,65 @@ log_format safe_stream escape=json
    'v2|$event|$status|$application_response|$request_time|$serial;$pl_sample';
 access_log syslog:server=unix:/run/panicless/events.sock,tag=panicless,nohostname
     safe_stream if=$send_event;
-""".replace("__CONTROL__", canary(config)).replace("__ROUTES__", lines)
+
+# No TCP listener and no proxy_pass. Only the local relay can copy
+# short-lived guard counters into an inactive worker.
+server {
+    listen unix:/run/slot/transfer.sock;
+    access_log off;
+    modsecurity off;
+    client_max_body_size 4m;
+    client_body_buffer_size 4m;
+    location = / { js_content handoff.transfer; }
+    location / { return 404; }
+}
+""".replace("__CRS__", CRS)
+        .replace("__CONTROL__", canary(config))
+        .replace("__ROUTES__", lines)
     ).encode()
 
 
 def gateway(config: Installation) -> Context:
     source = asset("waf/Dockerfile").decode()
     recipe, marker, _ = source.partition("ENV MYSHOP_EXPORT_GUARD=")
-    if not marker:
+    if not marker or f"RUN grep -Fq 'OWASP CRS ver.{CRS}' " not in recipe:
         raise SetupError("Проверьте версию шаблонов прокси.")
     recipe += (
         "COPY controller.js /etc/nginx/controller.js\n"
         "RUN sed -i '1i env PANICLESS_MODE;\\nenv PANICLESS_LIMITS;' "
         "/etc/nginx/templates/nginx.conf.template\n"
     )
+    recipe += r"""
+# Give a client a short reading pause. Bind this limit to the gateway
+# image so an image rollback cannot inherit settings from a newer CLI.
+ENV KEEPALIVE_TIMEOUT=3s
+COPY handoff.js /etc/nginx/handoff.js
+# Compile with the same interpreter as the runtime, including all policy imports.
+RUN njs -c 'import handoff from "/etc/nginx/handoff.js"; handoff.transfer;' \
+ && njs -c 'import controller from "/etc/nginx/controller.js"; controller.check;'
+# Derive both HTTP paths from the same pinned server, including all of
+# its upstream and security directives. Only sockets and persistence differ.
+RUN mkdir -p /run/slot && touch /run/slot/.owned && chown -R nginx:nginx /run/slot \
+ && chmod 750 /run/slot \
+ && cd /etc/nginx/templates/conf.d \
+ && awk '/^server [{]$/ {seen=1} seen {print} seen && /^}$/ {exit}' default.conf.template \
+    > /tmp/single.conf \
+ && sed -i -e '/listen .*PORT} default_server;/i\    listen unix:/run/slot/drain.sock;' \
+    -e '/listen .*PORT} default_server;/i\    listen unix:/run/slot/check.sock;' \
+    -e '/listen .*PORT} default_server;/c\    keepalive_timeout 0;' /tmp/single.conf \
+ && test "$(grep -c 'listen ' /tmp/single.conf)" = 2 \
+ && grep -q 'include includes/proxy_backend.conf;' /tmp/single.conf \
+ && grep -q 'include includes/cors.conf;' /tmp/single.conf \
+ && sed -i '/listen .*PORT} default_server;/a\    keepalive_requests 32;' default.conf.template \
+ && sed -i '/listen .*PORT} default_server;/a\    keepalive_time 4s;' default.conf.template \
+ && sed -i '/listen .*PORT} default_server;/a\    listen unix:/run/slot/probe.sock;' \
+ default.conf.template \
+ && sed -i '/listen .*PORT} default_server;/a\    listen unix:/run/slot/traffic.sock;' \
+ default.conf.template \
+ && sed -i 's|listen [$]{|listen 127.0.0.1:${|g' default.conf.template \
+ && grep -q 'listen unix:/run/slot/traffic.sock;' default.conf.template \
+ && cat /tmp/single.conf >> default.conf.template
+"""
     controller = (
         (CORE / "stack/controller.js")
         .read_text()
@@ -164,6 +218,7 @@ def gateway(config: Installation) -> Context:
         "Dockerfile": (recipe + "USER nginx\n").encode(),
         "export.js": asset("waf/export.js"),
         "controller.js": controller.encode(),
+        "handoff.js": (CORE / "stack/handoff.js").read_bytes(),
         "logging.conf.template": edge_config(config),
         "cors.conf.template": asset("waf/cors.conf.template").replace(
             b"protection.", b"controller."
@@ -177,8 +232,30 @@ def gateway(config: Installation) -> Context:
     }
 
 
+def relay() -> Context:
+    # Keep the listener independent of both upgradable images and all web libraries.
+    base = asset("traffic/Dockerfile").split(b"\nFROM ", 1)[1].splitlines()[0]
+    return {
+        "Dockerfile": b"FROM "
+        + base
+        + b"""
+RUN mkdir -p /run/panicless && chown 10001:101 /run/panicless && chmod 750 /run/panicless
+COPY wire.py /opt/panicless/wire.py
+COPY connections.py /opt/panicless/connections.py
+COPY selector.py /opt/panicless/selector.py
+COPY relay.py /relay.py
+USER 10001:101
+CMD ["python", "-I", "-B", "/relay.py"]
+""",
+        "relay.py": (CORE / "stack/relay.py").read_bytes(),
+        "selector.py": (CORE / "stack/selector.py").read_bytes(),
+        "wire.py": (CORE / "stream/wire.py").read_bytes(),
+        "connections.py": (CORE / "stream/connections.py").read_bytes(),
+    }
+
+
 def contexts(config: Installation) -> dict[str, Context]:
-    payload = {"gateway": gateway(config), "observer": observer()}
+    payload = {"gateway": gateway(config), "observer": observer(), "relay": relay()}
     if config.application.example:
         payload["app"] = shop()
     return payload

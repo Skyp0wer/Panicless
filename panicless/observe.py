@@ -144,7 +144,7 @@ def consume(
         def write(stamp: float, running: bool):
             snap = monitor.snapshot(stamp)
             if monitor.dirty:
-                save(path, profile.model_dump_json().encode())
+                save(path, monitor.checkpoint())
                 monitor.dirty = False
             latest = {"running": running, "snapshot": snap.model_dump()}
             save(directory / "latest.json", json.dumps(latest).encode())

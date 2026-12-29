@@ -83,6 +83,7 @@ def main() -> int:
     commands = parser.add_subparsers(required=True, dest="command")
     stack.register(commands)
     runtime.register(commands)
+    commands.add_parser("feedback", help="Показать ссылки для обратной связи без отправки данных")
     tutorial = commands.add_parser("demo", help="Учебный MyShop без Docker и сети")
     tutorial.add_argument("--out", type=Path, required=True, help="Новый каталог для примеров")
     manifests = commands.add_parser("catalog", help="Встроенные пакеты и проверка манифеста")
@@ -177,6 +178,14 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        if args.command == "feedback":
+            print(f"Panicless {version()} · Данные не отправляются.")
+            print("Вопрос, идея или ошибка · публично")
+            print("https://github.com/Skyp0wer/Panicless/issues/new/choose")
+            print("Возможная уязвимость · приватно")
+            print("https://github.com/Skyp0wer/Panicless/security/advisories/new")
+            print("Не прикладывайте токены, адреса onion, заказы, профили и журналы.")
+            return 0
         if args.command == "upgrade":
             return runtime.main(args)
         if args.command in stack.ACTIONS:

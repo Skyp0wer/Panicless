@@ -5,8 +5,10 @@ from typing import Annotated, Self
 from pydantic import Field, model_validator
 
 from ..models import Record
+from .bundle import canary
 from .jobs import Cycle
 from .mode import Policy, initial
+from .selector import VERSION
 from .settings import Ingress, Installation, Site, fingerprint
 
 type Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -22,6 +24,7 @@ BASE = dict(
     cpus=1,
     tmpfs=["/tmp:size=32m,mode=1777,noexec,nosuid,nodev"],
 )
+OWNER_CLIENT = ("python", "-I", "-S", "-B", "/opt/panicless/selector.py")
 APP_HEALTH = [
     "CMD",
     "python",
@@ -36,12 +39,31 @@ OBSERVER_HEALTH = [
 ]
 
 
+OLD_CRS = "4.32.0"  # Fixed meaning of receipts written before the pin field.
+
+
 class Deployment(Record):
     config: Installation
     builds: dict[str, Digest]
     images: dict[str, Digest]
     policies: dict[Ingress, Policy] = Field(default_factory=dict)
     cycle: Cycle | None = None
+    # A direct rollback must leave a receipt readable by pre-relay CLIs.
+    crs: str = Field(default=OLD_CRS, pattern=f"^{VERSION}$", exclude_if=lambda s: s == OLD_CRS)
+    alternates: list[Ingress] = Field(default_factory=list, exclude_if=lambda names: not names)
+
+    @property
+    def routed(self):
+        return "relay" in self.images
+
+    def lane(self, ingress):
+        return "b" if ingress in self.alternates else "a"
+
+    def rotated(self, entries):
+        return sorted(set(self.alternates) ^ set(entries))
+
+    def gateway(self, ingress):
+        return gate(self.lane(ingress), ingress)
 
     def same_example(self, other: Self) -> bool:
         return self.images.get("app") == other.images.get("app") and self.builds.get(
@@ -56,11 +78,19 @@ class Deployment(Record):
 
     @model_validator(mode="after")
     def check_keys(self) -> Self:
-        if set(self.policies) - set(self.config.listeners):
+        if (
+            self.alternates != sorted(set(self.alternates))
+            or set(self.alternates) - set(self.config.listeners)
+            or set(self.policies) - set(self.config.listeners)
+        ):
             raise ValueError("Missing listener")
         for policy in self.policies.values():
             policy.check(self.config)
         keys = {"gateway", "observer"}
+        if self.routed:
+            keys.add("relay")
+        elif self.alternates or self.crs != OLD_CRS:
+            raise ValueError("Unexpected gateway selection")
         if self.config.application.example:
             keys.add("app")
         if set(self.builds) != keys or set(self.images) != keys:
@@ -70,7 +100,19 @@ class Deployment(Record):
     def spec(self, site: Site) -> dict:
         if self.config.instance != site.config.instance:
             raise ValueError("Wrong instance")
-        return manifest(self.config, self.builds, self.policies, self.cycle)
+        return manifest(
+            self.config, self.builds, self.policies, self.cycle, alternates=self.alternates
+        )
+
+
+def gate(lane, ingress):
+    return ("gateway-" if lane == "a" else "alternate-") + ingress
+
+
+def readonly(volume, target):
+    return dict(
+        type="volume", source=volume, target=target, read_only=True, volume={"nocopy": True}
+    )
 
 
 def image_name(key, signature):
@@ -93,7 +135,12 @@ def profile_key(config: Installation, ingress: str, cycle: Cycle | None):
 
 
 def manifest(
-    config: Installation, builds: dict, policies: dict | None = None, cycle: Cycle | None = None
+    config: Installation,
+    builds: dict,
+    policies: dict | None = None,
+    cycle: Cycle | None = None,
+    *,
+    alternates=(),
 ) -> dict:
     images = {k: image_name(k, h) for k, h in builds.items()}
     app = config.application
@@ -140,7 +187,8 @@ def manifest(
             }
         scope = profile_key(config, ingress, cycle)
         observer = "observer-" + ingress
-        edge = "gateway-" + ingress
+        lane = "b" if ingress in alternates else "a"
+        edge = gate(lane, ingress)
         signals = "signals-" + ingress
         profile = "profile-" + scope[-20:]
         labels = {"io.panicless.settings": settings, "io.panicless.ingress": ingress}
@@ -186,15 +234,7 @@ def manifest(
             "ports": [bind(listener.port, 8080)],
             "networks": [front, *([origin] if origin in networks else [])],
             "depends_on": {observer: {"condition": "service_started", "required": False}},
-            "volumes": [
-                {
-                    "type": "volume",
-                    "source": signals,
-                    "target": "/run/panicless",
-                    "read_only": True,
-                    "volume": {"nocopy": True},
-                }
-            ],
+            "volumes": [readonly(signals, "/run/panicless")],
             "healthcheck": healthy(
                 [
                     "CMD",
@@ -212,4 +252,53 @@ def manifest(
         elif not app.network:
             services[edge]["extra_hosts"] = ["host.docker.internal:host-gateway"]
 
+        if "relay" in images:
+            # The relay never joins the application's network. Unix sockets
+            # are per installation, ingress and gateway lane.
+            relay = "relay-" + ingress
+            slots = {key: f"slot-{key}-{ingress}" for key in ("a", "b")}
+            for slot in slots.values():
+                volumes[slot] = {"labels": {"io.panicless.instance": config.instance}}
+            gateway = services[edge]
+            # A release boundary changes the observer's profile, not the gateway.
+            gateway["labels"] = {
+                **labels,
+                "io.panicless.settings": fingerprint([config.model_dump(), policy.model_dump()]),
+            }
+            gateway["volumes"].append(slots[lane] + ":/run/slot")
+            gateway["depends_on"].pop(observer)
+            if not gateway["depends_on"]:
+                del gateway["depends_on"]
+            services[relay] = {
+                **BASE,
+                "image": images["relay"],
+                "read_only": True,
+                "labels": {
+                    "io.panicless.settings": fingerprint([config.model_dump(), ingress]),
+                    "io.panicless.ingress": ingress,
+                },
+                "networks": [monitor],
+                "ports": gateway.pop("ports"),
+                "environment": {
+                    "HEALTH": app.health,
+                    "CANARY": canary(config),
+                    "SHOP": "1" if app.example else "0",
+                    "INGRESS": ingress,
+                },
+                "volumes": [
+                    signals + ":/run/panicless",
+                    *(readonly(volume, "/run/" + key) for key, volume in slots.items()),
+                ],
+                "sysctls": {"net.unix.max_dgram_qlen": 512},
+                "healthcheck": healthy(["CMD", *OWNER_CLIENT, "current"]),
+            }
+            collector = services[observer]
+            collector["labels"] = {
+                **labels,
+                "io.panicless.settings": fingerprint([config.model_dump(), scope]),
+            }
+            collector["depends_on"] = {relay: {"condition": "service_healthy"}}
+            collector["stop_grace_period"] = "15s"
+            collector["environment"]["PANICLESS_SHARED_FEED"] = "1"
+            collector["volumes"][0] = readonly(signals, "/run/panicless")
     return dict(services=services, volumes=volumes, networks=networks)

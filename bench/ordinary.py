@@ -1,8 +1,11 @@
 """Reconcile routine sessions against the isolated shop, gateway and WAF. No target option."""
 
 import argparse
+import subprocess
 import sys
 from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -19,6 +22,32 @@ from panicless.stack.settings import SetupError, encode, save_file
 VISITS = 1000
 STEPS = ("login", "checkout", "session", "logout")
 CODES = (200, 201, 200, 200)
+
+
+@dataclass(slots=True)
+class Progress:
+    """The last stage reached and the first known failure. No subprocess output."""
+
+    stage: str = "lab_start"
+    batch: int | None = None
+    failure: dict | None = None
+
+    @contextmanager
+    def track(self):
+        try:
+            yield
+        except isolated.LAB_ERRORS as error:
+            if self.failure is None:
+                if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+                    kind = "timeout"
+                elif isinstance(error, (isolated.CommandFailed, subprocess.SubprocessError)):
+                    kind = "command"
+                elif isinstance(error, OSError):
+                    kind = "io"
+                else:
+                    kind = "invalid"
+                self.failure = dict(stage=self.stage, batch=self.batch, kind=kind)
+            raise
 
 
 class Batch(Record):
@@ -73,32 +102,41 @@ def reconcile(raw, trace_log, audit_log):
     )
 
 
-def batch(expected):
+def batch(expected, progress):
     if not isolated.LIVE.get():
         raise ValueError("Disposable shop required")
-    with temporary_shop() as command:
+    progress.stage = "shop_start"
+    with temporary_shop() as command, progress.track():
+        progress.stage = "visits"
         raw = checked(command("exec", "-T", "shop", "python", "-B", "workload.py", "ordinary"))
+        progress.stage = "policy"
         if snapshot(command, audit="On") != expected:
             raise ValueError("Unexpected lab images or filtering policy")
-        return reconcile(
-            raw,
-            checked(command("exec", "-T", "waf", "cat", "/tmp/defense.trace")),
-            checked(command("exec", "-T", "waf", "cat", "/tmp/defense.audit")),
-        )
+        progress.stage = "trace"
+        trace = checked(command("exec", "-T", "waf", "cat", "/tmp/defense.trace"))
+        progress.stage = "audit"
+        audit = checked(command("exec", "-T", "waf", "cat", "/tmp/defense.audit"))
+        progress.stage = "reconcile"
+        result = reconcile(raw, trace, audit)
+        progress.stage = "shop_stop"
+        return result
 
 
 def initial(limit):
     return dict(format="panicless.ordinary.v1", planned=limit, complete=False, ok=False, batches=[])
 
 
-def run(data, file):
+def run(data, file, progress):
     limit = data["planned"]
     if not isolated.LIVE.get() or limit not in (1, 30):
         raise ValueError("Disposable shop and a fixed run size required")
+    progress.stage = "baseline"
     expected = reference()
     rows = data["batches"]
     for i in range(1, limit + 1):
-        row = batch(expected)
+        progress.batch = i
+        row = batch(expected, progress)
+        progress.stage = "checkpoint"
         rows.append(row)
         data["total"] = {
             key: sum(r[key] for r in rows)
@@ -112,6 +150,8 @@ def run(data, file):
         save_file(file, encode(data))
         if row["unexpected"]:
             break
+    progress.batch = None
+    progress.stage = "baseline_after"
     if reference() != expected:
         raise ValueError("Changed installation")
     return 0 if len(rows) == limit and data["total"]["unexpected"] == 0 else 1
@@ -135,7 +175,21 @@ def main():
         base.mkdir(mode=0o700, parents=True)
         save_file(file, encode(data), create=True)
         print(f"Отчёт · {file}", flush=True)
-        code = isolated.execute(lambda: run(data, file))
+        progress = Progress()
+        try:
+            # Preserve the first failure if stopping the lab also fails.
+            with progress.track(), isolated.disposable(), progress.track():
+                code = run(data, file, progress)
+                progress.stage = "lab_stop"
+        except isolated.LAB_ERRORS:
+            code = 2
+            data["failure"] = failure = progress.failure
+            number = f" · серия {failure['batch']}" if failure["batch"] else ""
+            print(
+                f"Проверка прервана{number} · этап {failure['stage']} · {failure['kind']}. "
+                "Проверьте состояние Docker и завершение очистки.",
+                file=sys.stderr,
+            )
         # Never publish success before the isolated lab has also been removed.
         data["complete"] = code in (0, 1) and len(data["batches"]) == data["planned"]
         data["ok"] = code == 0 and data["complete"]

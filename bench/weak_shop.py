@@ -9,6 +9,7 @@ from examples.myshop.live.defense.lab import reference, running_image
 from examples.myshop.live.gateway import compose
 from examples.myshop.live.runner import ROOT, write_json
 from examples.myshop.live.traffic.runner import (
+    StepMismatch,
     artifact,
     isolated,
     require,
@@ -120,6 +121,8 @@ def main():
         run(base, info)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         info["error"] = type(error).__name__
+        if isinstance(error, StepMismatch):
+            info["mismatch"] = error.details
         print(f"Не завершён этап «{info['stage']}».", file=sys.stderr)
     write_json(base / "weak-shop.json", info)
     return 0 if info["complete"] else 2

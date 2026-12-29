@@ -59,6 +59,8 @@ def run_private_lab(*, streaming: Path | None = None) -> tuple[Result, list[dict
                 failure = Incomplete.model_validate(data["traffic"])
                 write_json(streaming / "incomplete.json", failure.model_dump())
                 print(f"Onion · {failure.stage} · {failure.cause} · групп {failure.groups}")
+                if failure.timing:
+                    print(failure.timing.summary())
         app = parse_result("C", "onion", proc.returncode, json.dumps(data["application"]))
         try:
             log = run("exec", "-T", "waf", "tail", "-n", "32", "/tmp/shop-controls.jsonl")

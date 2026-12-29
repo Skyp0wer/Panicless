@@ -45,7 +45,7 @@ def interrupt(site):
         try:
             # Stop the control process after the Compose change, before HTTP confirmation.
             with patch.object(revision, "report", side_effect=KeyboardInterrupt):
-                revision.switch(engine, receipt(site), target)
+                revision.switch(engine, receipt(site), target, allow_rebind=True)
         except KeyboardInterrupt:
             require(receipt(site) == target and revision.read(site).pending, "Missing journal")
         else:
@@ -74,13 +74,14 @@ def trained(listener):
 
 def check(root, previous):
     old, baseline = test_cli(root, previous)
+    changing_app = baseline != "0.1.1rc3"
     command(root, "init", "--example", "myshop", "--yes", executable=old)
     site = Site(root / "panicless.json")
 
     def refresh(*args, expected):
-        value = command(root, "refresh", *args)
+        value = command(root, "refresh", "--allow-rebind", *args)
         require(value["change"] == expected, "Unexpected transition")
-        require(value["example_update_pending"] is True, "Missing demo upgrade notice")
+        require(value["example_update_pending"] is changing_app, "Wrong demo upgrade notice")
         return value["listeners"][0]
 
     try:
@@ -93,10 +94,16 @@ def check(root, previous):
         for _ in range(2 * SIZE):
             request(port, "/api/me", 200)
         _, viewer = request(port, "/api/login", 200, {"role": "viewer"})
-        require(re.fullmatch(r"myshop_session=[A-Za-z0-9_-]{43}", viewer), "Wrong legacy session")
+        token = r"[A-Za-z0-9_-]{43}" if changing_app else r"[a-f0-9]{64}"
+        require(re.fullmatch("myshop_session=" + token, viewer), "Wrong original session")
         request(port, "/api/orders", 201, {"product_id": 1, "quantity": 2}, viewer)
         diagnosed = command(root, "doctor")["listeners"][0]
         reference = trained(diagnosed)
+        refused = command(root, "refresh", "--build", expected=2)
+        require(
+            "--allow-rebind" in refused["error"] and receipt(site) == before,
+            "A legacy deployment was silently rebound",
+        )
         start = time.monotonic()
         after = refresh("--build", expected="updated")
         applied = round(time.monotonic() - start, 2)
@@ -121,6 +128,8 @@ def check(root, previous):
         back = refresh("--rollback", expected="rollback")
         elapsed = round(time.monotonic() - start, 2)
         require(receipt(site).images == before.images, "Old images missing")
+        old_report = command(root, "doctor", executable=old)
+        require(old_report["listeners"][0]["application"], "Old CLI lost the restored deployment")
         require(back["mode"] == "learn" and trained(back) == reference, "Old mode restored")
         interrupt(site)
         held = command(root, "watch", "--once", "--repair", expected=2)
@@ -188,7 +197,7 @@ def check(root, previous):
         )
         fresh = receipt(site)
         require(
-            fresh.images["app"] != before.images["app"]
+            (fresh.images["app"] != before.images["app"]) is changing_app
             and fresh.images == current.images | {"app": fresh.images["app"]},
             "Wrong images after restart",
         )
@@ -197,9 +206,9 @@ def check(root, previous):
         _, buyer = request(latest, "/api/login", 200, {"role": "viewer"})
         require(re.fullmatch(r"myshop_session=[a-f0-9]{64}", buyer), "Wrong new session")
         request(latest, "/api/orders", 201, {"product_id": 1, "quantity": 1}, buyer)
-        mixed = command(root, "refresh", "--rollback", expected=2)
+        mixed = command(root, "refresh", "--rollback", expected=2 if changing_app else 0)
         require(
-            "MyShop" in mixed["error"]
+            (("MyShop" in mixed["error"]) if changing_app else mixed["change"] == "unchanged")
             and receipt(site) == fresh
             and not revision.read(site).pending,
             "An incompatible gateway was allowed to replace a working one",
@@ -219,7 +228,8 @@ def check(root, previous):
             application_kept_until_stop=True,
             legacy_guard_verified=True,
             fresh_session_verified=True,
-            incompatible_rollback_rejected=True,
+            implicit_rebind_rejected=True,
+            cold_rollback="incompatible" if changing_app else "unchanged",
             cycle=["updated", "unchanged", "rollback", "interrupted", "recovered", "updated"],
             groups=8,
             learned_profile_unchanged=True,

@@ -5,7 +5,7 @@ from html import escape
 
 from ..page import page
 from .model import ONION_SCOPE, SIZE, WARMUP, Change, Window
-from .monitor import IDLE, Snapshot
+from .monitor import IDLE, Snapshot, Timing
 from .signals import METRICS
 
 LABEL = {
@@ -85,6 +85,16 @@ STYLES = """
 """
 
 
+def timing_message(signal: Timing | None) -> str:
+    """Older local readings have just the timing_only flag."""
+    return {
+        "pace": "Вырос темп запросов.",
+        "latency": "Выросло время обработки у шлюза (p90).",
+        "both": "Выросли темп запросов и время обработки у шлюза (p90).",
+        None: "В последней группе отклонился только темп или задержка.",
+    }[signal]
+
+
 def stamp(ts: int | None, *, date: bool = False) -> str:
     if ts is None:
         return "—"
@@ -149,7 +159,13 @@ def status(s: Snapshot) -> tuple[str, str, str]:
             "Ожидаем запросы",
             ("Откройте витрину MyShop. Служебные проверки доступности в обучение не входят."),
         )
-    if state.open_alert and row and row.phase != "recovering":
+    if state.open_alert and row and s.recovery_remaining == 2:
+        if s.timing_only:
+            return (
+                "bad",
+                "Тревога остаётся открытой",
+                timing_message(s.timing_signal) + " Ждём две обычные группы подряд.",
+            )
         return (
             "bad",
             "Устойчивое отклонение",
@@ -370,7 +386,8 @@ def dashboard(
             f'<div class="meter"><div style="width:{accepted}%"></div>'
             f'<div class="pending" style="width:{pending}%"></div></div>'
             f'<p class="note">В текущей группе {s.partial} из {SIZE} запросов. '
-            f"Для профиля нужно минимум {SIZE * WARMUP}. Исключено групп {state.excluded}.</p>"
+            f"Для профиля нужно минимум {SIZE * WARMUP}. "
+            f"Осталось принять групп — {s.warmup_remaining}. Исключено групп {state.excluded}.</p>"
         )
     if row and row.phase == "watch":
         body += evidence(row, title="Проверяем сдвиг", labels=labels)

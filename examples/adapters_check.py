@@ -18,7 +18,8 @@ def run(name):
         rooms = name == "booking"
         entry = "/rooms" if rooms else "/projects"
         require(
-            app.proxy(entry) == ({"rooms": [1, 2, 3]} if rooms else {"projects": ["atlas"]}),
+            app.proxy(entry, keepalive=rooms)
+            == ({"rooms": [1, 2, 3]} if rooms else {"projects": ["atlas"]}),
             "Wrong application response",
         )
         fetch = "/reservations/export" if rooms else "/projects/export"
@@ -73,6 +74,9 @@ def run(name):
             "sdk_events": len(events),
             "origin_decisions": actual,
             "nginx": True,
+            "stable_entry": True,
+            "policy_switches": 2,
+            "keepalive": rooms,
             "bindings": True,
             "waf": doctor["control"],
             "no_private_fields": True,

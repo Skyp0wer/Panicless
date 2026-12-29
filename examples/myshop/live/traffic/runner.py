@@ -10,7 +10,7 @@ from uuid import uuid4
 from panicless.inputs import unique_json
 from panicless.page import page
 from panicless.stream.checkpoint import LIMIT
-from panicless.stream.model import SCOPE, SIZE
+from panicless.stream.model import SCOPE, SIZE, Phase
 from panicless.stream.monitor import Snapshot
 from panicless.stream.report import dashboard, fmt
 
@@ -66,39 +66,94 @@ def isolated(*, disabled: bool = False):
         checked(command("down", "--timeout", "3", "--volumes"))
 
 
-def sample(command, stage: str, *, gaps: int = 0) -> Snapshot:
+def unexpected_visits(state):
+    return [
+        row.index
+        for row in state.history
+        if not (
+            row.values.values["checkout"] == row.values.values["export"] == 1
+            and not any(row.values.values[k] for k in ("failed", "rejected", "edge", "other"))
+        )
+    ]
+
+
+class StepMismatch(ValueError):
+    """Only keep bounded indicators from the validated, built-in observer."""
+
+    def __init__(self, result: Snapshot, *, gaps: int, expected=None):
+        super().__init__("Unexpected MyShop observation")
+        state = result.state
+        plan = dict(gaps=gaps)
+        if expected is not None:
+            count, phase, learned = expected
+            plan.update(groups=count, phase=phase, learned=learned)
+        self.details = dict(
+            expected=plan,
+            observed=dict(
+                groups=state.groups,
+                phase=state.last.phase if state.last else None,
+                learned=state.learned,
+                excluded=state.excluded,
+                gaps=state.gaps,
+                invalid=state.invalid,
+                discarded=state.discarded,
+                alerts=state.alerts,
+                partial=result.partial,
+                paused=result.paused_total,
+                delivery=result.delivery,
+                guard=result.guard,
+                orders_guard=result.orders_guard,
+                sequenced=result.sequenced,
+                storage_ok=result.storage_ok,
+            ),
+            recent=[
+                dict(
+                    group=row.index, phase=row.phase, metrics=sorted(c.metric for c in row.changes)
+                )
+                for row in state.history
+                if not row.learned
+            ],
+        )
+        if expected is not None:
+            self.details["observed"]["unexpected_visits"] = unexpected_visits(state)
+
+
+def sample(
+    command, stage: str, *, gaps: int = 0, expected: tuple[int, Phase, int] | None = None
+) -> Snapshot:
     raw = checked(command("exec", "-T", "shop", "python", "-B", "journey.py", stage))
     require(len(raw) <= LIMIT)
     result = Snapshot.model_validate(unique_json(raw))
-    require(
-        result.state.scope == SCOPE
-        and not result.partial
-        and result.delivery == "live"
-        and result.sequenced
-        and result.guard is True
-        and result.orders_guard is True
-        and result.storage_ok
-        and result.state.gaps == gaps
-        and not (result.state.invalid or result.state.discarded)
-    )
+    state = result.state
+    require(state.scope == SCOPE)
+    if (
+        result.partial
+        or result.delivery != "live"
+        or not result.sequenced
+        or result.guard is not True
+        or result.orders_guard is not True
+        or not result.storage_ok
+        or state.gaps != gaps
+        or state.invalid
+        or state.discarded
+    ):
+        raise StepMismatch(result, gaps=gaps, expected=expected)
     return result
 
 
-def step(command, stage: str, count: int, phase: str, learned: int, *, gaps: int = 0) -> Snapshot:
-    result = sample(command, stage, gaps=gaps)
+def step(command, stage: str, count: int, phase: Phase, learned: int, *, gaps: int = 0) -> Snapshot:
+    expected = count, phase, learned
+    result = sample(command, stage, gaps=gaps, expected=expected)
     state = result.state
-    require(
+    if not (
         result.total == count * SIZE
         and not result.paused_total
         and state.last
         and state.last.phase == phase
         and state.learned == learned
-        and all(
-            row.values.values["checkout"] == row.values.values["export"] == 1
-            and not any(row.values.values[k] for k in ("failed", "rejected", "edge", "other"))
-            for row in state.history
-        )
-    )
+        and not unexpected_visits(state)
+    ):
+        raise StepMismatch(result, gaps=gaps, expected=expected)
     return result
 
 
@@ -522,7 +577,9 @@ def run_traffic(base: Path, *, test: bool) -> int:
             )
             require(result.delivery == "live" and result.storage_ok)
         info["exit"] = 0
-    except (OSError, ValueError, HTTPException, subprocess.SubprocessError):
+    except (OSError, ValueError, HTTPException, subprocess.SubprocessError) as error:
+        if isinstance(error, StepMismatch):
+            info["mismatch"] = error.details
         print(f"Неполные данные. Проверьте этап «{info['stage']}».", file=sys.stderr)
     if test and base.is_dir():
         write_json(base / "traffic-test.json", info)

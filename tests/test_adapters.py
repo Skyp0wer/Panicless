@@ -195,7 +195,7 @@ def test_existing_nginx_can_only_point_to_this_entrance():
     engine = SimpleNamespace(
         site=SimpleNamespace(config=c), ports=lambda *_: {"gateway": 30001, "observer": 40123}
     )
-    running = SimpleNamespace(config=c)
+    running = SimpleNamespace(config=c, routed=True)
     snippet = nginx(engine, running, "web")["nginx"]
     assert ":30001;" in snippet and "40123" not in snippet and "8000;" not in snippet
     assert "proxy_next_upstream off" in snippet

@@ -67,22 +67,40 @@ def local_service():
     return _OnionConnection("localhost", timeout=15)
 
 
+class ShopNotListening(RuntimeError):
+    """The demo origin never opened its own local port."""
+
+
+class ShopStopped(RuntimeError):
+    """The origin process exited before the health check."""
+
+
 def _shop_ready(server):
-    for _ in range(50):
-        if server.poll() is not None:
-            raise RuntimeError("Shop did not bind")
-        try:
-            with closing(HTTPConnection("127.0.0.1", SHOP_PORT, timeout=1)) as conn:
-                conn.request("GET", "/health")
-                res = conn.getresponse()
-                require(
-                    res.status == 200
-                    and json.loads(res.read()) == {"build": "C", "ingress": "onion"}
-                )
-                return
-        except ConnectionRefusedError:
-            time.sleep(0.1)
-    raise RuntimeError("Shop unavailable")
+    # Only a refused connect is safe to repeat. Once connected, validate the
+    # first response. This separate start-up budget never applies to a visit.
+    deadline = time.monotonic() + 15
+    while server.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ShopNotListening
+        with closing(HTTPConnection("127.0.0.1", SHOP_PORT, timeout=min(remaining, 1))) as conn:
+            try:
+                conn.connect()
+            except ConnectionRefusedError:
+                pause = min(0.1, deadline - time.monotonic())
+                if pause > 0:
+                    time.sleep(pause)
+                continue
+            require(time.monotonic() < deadline)
+            conn.request("GET", "/health")
+            res = conn.getresponse()
+            require(
+                res.status == 200
+                and json.loads(res.read()) == {"build": "C", "ingress": "onion"}
+                and time.monotonic() < deadline
+            )
+            return
+    raise ShopStopped
 
 
 def _ready():
@@ -104,23 +122,31 @@ def _ready():
     raise RuntimeError("HS unavailable")
 
 
+def start_network(stage):
+    require(stage in ("init", "bootstrap"))
+    args = ["init", "--net", "hs-v3-min"] if stage == "init" else ["bootstrap"]
+    print(f"Chutney · {stage}", file=sys.stderr, flush=True)
+    # Tool output may contain private endpoints. The lab container is ephemeral.
+    subprocess.run(
+        [CHUTNEY, *args],
+        cwd="/tmp",
+        # Nine Tor processes share 1 GiB. Keep glibc's initial 128 KiB mmap
+        # threshold fixed so large temporary allocations can return to the OS.
+        env={**os.environ, "MALLOC_MMAP_THRESHOLD_": "131072"},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=330,
+        check=True,
+    )
+
+
 def main():
     stage = "изоляция"
     try:
         _isolated()
         sys.addaudithook(_forbid_dns)
-        for args in (["init", "--net", "hs-v3-min"], ["bootstrap"]):
-            stage = args[0]
-            print(f"Chutney · {stage}", file=sys.stderr, flush=True)
-            # Tool output may contain private endpoints. The lab container is ephemeral.
-            subprocess.run(
-                [CHUTNEY, *args],
-                cwd="/tmp",
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=330,
-                check=True,
-            )
+        for stage in ("init", "bootstrap"):
+            start_network(stage)
         _isolated()
         stage = "транспорт"
         with subprocess.Popen(
@@ -142,7 +168,7 @@ def main():
             stderr=subprocess.DEVNULL,
         ) as server:
             try:
-                stage = "запуск MyShop"
+                stage = "ответ /health при запуске MyShop"
                 _shop_ready(server)
                 stage = "передача через onion"
                 _ready()
@@ -165,6 +191,10 @@ def main():
                 return code
             finally:
                 server.terminate()
-    except Exception:
+    except Exception as error:
+        if isinstance(error, ShopNotListening):
+            stage = "открытие порта MyShop"
+        elif isinstance(error, ShopStopped):
+            stage = "работа процесса MyShop"
         print(f"Не удалось подтвердить этап «{stage}» в изолированном стенде.", file=sys.stderr)
         return 2

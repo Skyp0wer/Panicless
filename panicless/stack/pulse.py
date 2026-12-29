@@ -1,17 +1,35 @@
 """Persist only the last bounded health result, with its exact runtime binding."""
 
 import time
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ..inputs import CONFIG_LIMIT, present, read_input, unique_json
 from ..models import Record
-from ..stream.signals import Count, Timestamp
+from ..stream.model import WARMUP
+from ..stream.monitor import Timing
+from ..stream.signals import SIZE, Count, Timestamp
 from ..stream.survey import Mode
 from .settings import Ingress, encode, fingerprint, save_file
 
 FRESH = 120
+
+
+class Progress(Record):
+    partial: Count = Field(lt=SIZE)
+    discarded: Count
+    excluded: Count
+    warmup_remaining: Count = Field(le=WARMUP)
+    recovery_remaining: Count = Field(le=2)
+    timing_only: bool
+    timing_signal: Timing | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def consistent(self) -> Self:
+        if self.timing_signal is not None and not self.timing_only:
+            raise ValueError("Unexpected timing signal")
+        return self
 
 
 class Reading(Record):
@@ -39,6 +57,7 @@ class Reading(Record):
     rejected: Count = 0
     edge: Count = 0
     failed: Count = 0
+    progress: Progress | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def healthy(self):
@@ -59,10 +78,13 @@ def identity(site, active):
 
 
 def remember(site, active, rows):
-    items = [
-        Reading.model_validate({k: v for k, v in row.items() if k in Reading.model_fields})
-        for row in rows
-    ]
+    items = []
+    for row in rows:
+        data = {k: v for k, v in row.items() if k in Reading.model_fields and k != "progress"}
+        # A returned legacy CLI must still be able to open its own panel.
+        if active.routed and row.get("events") and "partial" in row:
+            data["progress"] = {k: v for k, v in row.items() if k in Progress.model_fields}
+        items.append(Reading.model_validate(data))
     record = Snapshot(at=int(time.time()), fingerprint=identity(site, active), items=items)
     save_file(site.data / "pulse.json", encode(record.model_dump()))
 

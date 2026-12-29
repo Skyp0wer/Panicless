@@ -6,6 +6,7 @@ import sys
 from http.client import HTTPException
 from pathlib import Path
 
+from ..stream.report import timing_message
 from . import discovery, jobs, panel, preflight, profiles, revision, rollout, vault, watch
 from .adapters import nginx, write_sdk
 from .engine import Engine, activate, receipt
@@ -47,6 +48,11 @@ def register(commands):
             )
         cmd.add_argument("--json", action="store_true", help="Сводка для скрипта")
         if action == "refresh":
+            cmd.add_argument(
+                "--allow-rebind",
+                action="store_true",
+                help="Разрешить перенос порта с простоем при изменении постоянного входа",
+            )
             options = cmd.add_mutually_exclusive_group()
             options.add_argument(
                 "--build", action="store_true", help="Разрешить сборку новых образов"
@@ -136,7 +142,12 @@ def register(commands):
             cmd.add_argument(
                 "--shared-network-namespace",
                 action="store_true",
-                help="Nginx использует сетевое пространство прокси",
+                help="Nginx использует сетевое пространство контейнера входа",
+            )
+            cmd.add_argument(
+                "--keepalive",
+                action="store_true",
+                help="Показать upstream для http и location для server с пулом соединений",
             )
         elif action == "sdk":
             cmd.add_argument("language", choices=["python", "node"])
@@ -256,6 +267,7 @@ def execute(args):
                 enabled=watch.wanted(site),
                 build=args.build,
                 rollback=args.rollback,
+                allow_rebind=getattr(args, "allow_rebind", False),
                 recover=args.recover,
             )
         if action == "deploy":
@@ -268,7 +280,8 @@ def execute(args):
                 raise
         if action == "down":
             watch.store_switch(site, False)
-            engine.invoke(running, "down", timeout=100)
+            # Stop both slots even with an interrupted migration or a damaged journal.
+            engine.invoke(running, "down", "--remove-orphans", timeout=100)
             engine.confirm_down(running)
             if args.purge:
                 engine.invoke(running, "down", "--volumes", timeout=100)
@@ -279,7 +292,13 @@ def execute(args):
         if action == "insights":
             return discovery.inspect(engine, running, args.ingress, args.target)
         if action == "proxy":
-            return nginx(engine, running, args.ingress, shared=args.shared_network_namespace)
+            return nginx(
+                engine,
+                running,
+                args.ingress,
+                shared=args.shared_network_namespace,
+                keepalive=args.keepalive,
+            )
         if action == "up":
             live = running is not None and watch.wanted(site)
             target = engine.prepare(offline=args.offline, keep_example=live)
@@ -331,6 +350,12 @@ def print_result(result):
         print("Адаптер сохранён. Проверьте соответствие операций и прав приложения.")
         return
     if result["kind"] == "proxy":
+        if service := result.get("network_service"):
+            print(f"# Сетевое пространство сервиса {service}")
+        if upstream := result.get("upstream"):
+            print("# В блок http, вне server")
+            print(upstream)
+            print("# В нужный блок server")
         print(result["nginx"], end="")
         return
     print(result["project"])
@@ -348,6 +373,13 @@ def print_result(result):
             }[result["change"]]
         )
         if result["change"] in ("updated", "rollback", "recovered"):
+            if result.get("continuous_entry"):
+                print("Постоянный вход сохранил локальный порт.")
+            else:
+                print("Порт перепривязан. Проверьте адрес входа.")
+            if result.get("lost_gateway"):
+                print("Остановился шлюз на входе " + ", ".join(result["lost_gateway"]) + ".")
+                print("Возможен перерыв обслуживания. Проверьте заказы и временные ограничения.")
             print("При смене контейнеров часть событий могла не попасть в профиль.")
     if result["kind"] == "init":
         print("Настройки сохранены. Следом выполните panicless up с тем же файлом.")
@@ -386,6 +418,17 @@ def print_result(result):
                     "warming": "  Эталон ещё обучается",
                 }[item["learning"]]
             )
+            if "partial" in item:
+                print(
+                    f"  Получено запросов — {item['requests']}. Полных групп — {item['groups']}."
+                    f" В текущей группе — {item['partial']}. Вне групп — {item['discarded']}."
+                )
+            if remaining := item.get("warmup_remaining"):
+                print(f"  До эталона нужно групп — {remaining}. Исключено — {item['excluded']}.")
+            if item.get("timing_only"):
+                print("  " + timing_message(item.get("timing_signal")))
+            if remaining := item.get("recovery_remaining"):
+                print(f"  До закрытия тревоги нужно обычных групп подряд — {remaining}.")
     if not result["ok"]:
         print(
             "Проверьте Docker, сеть, путь готовности и свободное место. Повторите panicless doctor."

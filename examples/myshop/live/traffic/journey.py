@@ -6,7 +6,7 @@ import time
 from contextlib import closing
 from http.client import HTTPConnection
 
-from check_shop import check_role, request, require
+from check_shop import check_role, public_reads, request, require
 from control import measure_all
 
 
@@ -39,22 +39,25 @@ def visit(catalog, *, first=False, ingress="web"):
     pause = 0.2 if ingress == "onion" else 0.025
     product = None
     paths = ["/"] * 2 + ["/api/products"] * catalog + ["/api/me"] * (13 - catalog)
-    for index, path in enumerate(paths):
-        _, body = request(path)
-        if first and index == 0:
-            # See the very first event before a complete group is available.
-            for _ in range(60):
-                partial = read()
-                require(partial["storage_ok"] and partial["delivery"] == "live")
-                if partial["partial"]:
-                    break
-                time.sleep(0.05)
-            require(partial["partial"] == partial["minute"] == 1 and not partial["state"]["groups"])
-        if path == "/api/products":
-            product = json.loads(body)[0]
-        if path == "/api/me":
-            require(json.loads(body) == {"role": None})
-        time.sleep(pause)
+    with public_reads(ingress) as read_public:
+        for index, path in enumerate(paths):
+            _, body = read_public(path)
+            if first and index == 0:
+                # See the very first event before a complete group is available.
+                for _ in range(60):
+                    partial = read()
+                    require(partial["storage_ok"] and partial["delivery"] == "live")
+                    if partial["partial"]:
+                        break
+                    time.sleep(0.05)
+                require(
+                    partial["partial"] == partial["minute"] == 1 and not partial["state"]["groups"]
+                )
+            if path == "/api/products":
+                product = json.loads(body)[0]
+            if path == "/api/me":
+                require(json.loads(body) == {"role": None})
+            time.sleep(pause)
     require(check_role("manager", product, "C", ingress)["decision"] == "allow")
 
 

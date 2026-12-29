@@ -8,14 +8,14 @@ from uuid import uuid4
 
 from ..inputs import unique_json
 from ..stream.monitor import STALE, Snapshot
-from .bundle import canary, shop, tag
+from .bundle import CRS, canary, shop, tag
 from .compose import Deployment
 from .engine import Engine
 from .mode import Policy, initial
 from .pulse import remember
 from .settings import Installation, SetupError
 
-PROXY = "modsecurity-crs/4.32.0"
+PROXY = "modsecurity-crs/" + CRS
 MAX = 1024 * 1024
 
 
@@ -88,9 +88,11 @@ def examine(
     ports: dict,
     *,
     active=True,
+    crs: str = CRS,
     policy: Policy | None = None,
     scope: str | None = None,
 ) -> dict:
+    proxy = "modsecurity-crs/" + crs
     item = dict(
         ingress=ingress,
         local_only=True,
@@ -115,7 +117,7 @@ def examine(
             code, h, health = fetch(port, config.application.health)
             item["application"] = (
                 code == 200
-                and h.get("x-panicless-proxy") == PROXY
+                and h.get("x-panicless-proxy") == proxy
                 and h.get("x-panicless-upstream") == "1"
                 and h.get("x-content-type-options") == "nosniff"
                 and (
@@ -127,7 +129,7 @@ def examine(
             code, h, _ = fetch(port, canary(config), nonce=nonce)
             item["control"] = (
                 code == 403
-                and h.get("x-panicless-proxy") == PROXY
+                and h.get("x-panicless-proxy") == proxy
                 and h.get("x-panicless-upstream") == "0"
                 and h.get("x-panicless-proof") == nonce
             )
@@ -157,6 +159,8 @@ def examine(
                     if s.state.initial
                     else "warming",
                     requests=s.total,
+                    partial=s.partial,
+                    discarded=s.state.discarded,
                     pauses=s.paused_total,
                     paused_exports=s.paused_exports,
                     paused_order_reads=s.paused_order_reads,
@@ -166,6 +170,11 @@ def examine(
                     edge=s.recent.edge,
                     failed=s.recent.failed,
                     groups=s.state.groups,
+                    excluded=s.state.excluded,
+                    warmup_remaining=s.warmup_remaining,
+                    recovery_remaining=s.recovery_remaining,
+                    timing_only=s.timing_only,
+                    timing_signal=s.timing_signal,
                     alerts=s.state.alerts,
                     open_alert=s.state.open_alert,
                     gaps=s.state.gaps,
@@ -192,6 +201,7 @@ def report(engine: Engine, deployment: Deployment, *, active=True) -> dict:
             i,
             engine.ports(deployment, i),
             active=active,
+            crs=deployment.crs,
             policy=deployment.policy(i),
             scope=deployment.scope(i),
         )

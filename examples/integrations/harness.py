@@ -119,17 +119,26 @@ class Service:
         require(MARKER not in data and "_session=" not in data, "Fixture data in events")
         return [json.loads(x) for x in data.splitlines()]
 
-    def gateway_id(self):
+    def entry_id(self):
         deploy = receipt(self.engine.site)
+        require(deploy and deploy.routed, "Expected a stable entry")
+        binding = self.engine.owned(deploy, "relay", "web")
         require(
-            self.engine.ports(deploy, "web").get("gateway") == self.ports["gateway"],
-            "Unexpected gateway",
+            binding
+            and binding[1] == self.ports["gateway"]
+            and self.engine.ports(deploy, "web") == self.ports,
+            "Unexpected entry",
         )
-        return self.engine.invoke(deploy, "ps", "--quiet", "gateway-web")
+        return binding[0]
 
-    def proxy(self, path):
-        # Exercise the generated location with another Nginx inside this fixture's namespace.
-        snippet = self.cli("proxy", "--shared-network-namespace")["nginx"]
+    def proxy(self, path, *, keepalive):
+        # The outer Nginx keeps its network namespace across both gateway changes.
+        flags = ["--keepalive"] if keepalive else []
+        material = self.cli("proxy", "--shared-network-namespace", *flags)
+        require(
+            material["network_service"] == "relay-web" and ("upstream" in material) == keepalive,
+            "Unexpected Nginx adapter",
+        )
         require(f"127.0.0.1:{self.ports['gateway']};" in self.cli("proxy")["nginx"], "Wrong port")
         config = (
             """error_log /dev/stderr crit;
@@ -142,13 +151,16 @@ http {
     fastcgi_temp_path /tmp/fcgi;
     uwsgi_temp_path /tmp/uwsgi;
     scgi_temp_path /tmp/scgi;
+"""
+            + material.get("upstream", "")
+            + """
     server {
         listen 127.0.0.1:9070;
 """
-            + snippet
+            + material["nginx"]
             + "\n}\n}\n"
         )
-        gateway = self.gateway_id()
+        entry = self.entry_id()
         base = image_name("gateway", receipt(self.engine.site).builds["gateway"])
         recipe = (
             f"FROM {base}\nCOPY nginx.conf /etc/nginx/test.conf\n"
@@ -160,24 +172,45 @@ http {
         )
         with ExitStack() as stack:
             ident = container(
-                stack, self.engine, "container:" + gateway, image_name("adapter", signature)
+                stack, self.engine, "container:" + entry, image_name("adapter", signature)
             )
-            for _ in range(10):
-                out = self.engine.run(
+
+            def get(target, *, startup=False):
+                return self.engine.run(
                     "exec",
                     ident,
                     "curl",
                     "-sSf",
                     "--max-time",
                     "3",
-                    "http://127.0.0.1:9070" + path,
-                    optional=True,
+                    "http://127.0.0.1:9070" + target,
+                    optional=startup,
                 )
+
+            for _ in range(10):
+                out = get("/health", startup=True)
                 if out:
-                    self.count += 1
-                    return json.loads(out)
+                    break
                 time.sleep(0.1)
-            raise ValueError("No response through generated Nginx adapter")
+            require(out and json.loads(out) == {"ok": True}, "Adapter failed to start")
+            for mode, lane in (("observe", "b"), ("learn", "a")):
+                result = self.cli("mode", mode)
+                item = result["listeners"][0]
+                require(
+                    result["continuous_entry"]
+                    and item["mode"] == mode
+                    and item["application"]
+                    and item["events"]
+                    and item["control"]
+                    and item["ports"] == self.ports
+                    and receipt(self.engine.site).lane("web") == lane
+                    and self.entry_id() == entry,
+                    "Unexpected changes during gateway switch",
+                )
+                require(json.loads(get("/health")) == {"ok": True}, "Adapter lost the upstream")
+            response = json.loads(get(path))
+            self.count += 1
+            return response
 
 
 @contextmanager

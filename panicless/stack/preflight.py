@@ -60,7 +60,12 @@ def display(result):
         )
         return
     if result["missing"]:
-        images = {"gateway": "прокси", "observer": "наблюдатель", "app": "магазин"}
+        images = {
+            "gateway": "прокси",
+            "observer": "наблюдатель",
+            "app": "магазин",
+            "relay": "постоянный вход",
+        }
         print("Потребуется сборка · " + ", ".join(images[x] for x in result["missing"]))
         print("Для первой сборки запустите panicless up при наличии сети.")
     else:

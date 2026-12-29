@@ -1,6 +1,6 @@
 [project]
 name = "panicless-release-core"
-version = "0.1.1rc3"
+version = "0.1.1rc4"
 description = "Local release evidence, traffic learning and protection reports for web and onion"
 readme = "README.md"
 license = "MIT"
@@ -15,6 +15,7 @@ dependencies = [
 [project.urls]
 Repository = "https://github.com/Skyp0wer/Panicless"
 Issues = "https://github.com/Skyp0wer/Panicless/issues"
+Feedback = "https://github.com/Skyp0wer/Panicless/issues/new/choose"
 
 [project.scripts]
 panicless = "panicless.__main__:main"

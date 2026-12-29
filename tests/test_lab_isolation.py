@@ -391,3 +391,30 @@ def test_diagnosis_is_explicit_and_never_uses_permanent_bindings(monkeypatch, ar
     else:
         assert run() == (0 if args else 1)
         assert calls == (["isolated"] if args else [])
+
+
+def test_transport_only_does_not_start_or_stop_a_second_shop(tmp_path, monkeypatch):
+    lab = isolated.Lab(tmp_path, transport_only=True)
+    calls = []
+
+    def inspect(argv, **kwargs):
+        calls.append(tuple(argv))
+        if argv[1] == "context":
+            return SimpleNamespace(stdout="unix:///local")
+        if argv[1] == "version":
+            return SimpleNamespace(stdout="28.1.0")
+        if argv[1:3] == ["image", "inspect"]:
+            return SimpleNamespace(returncode=1)
+        assert tuple(argv[-2:]) in (("build", "shop"), ("build", "transport"))
+
+    monkeypatch.setattr(isolated, "run", inspect)
+    monkeypatch.setattr(lab, "command", lambda *_: ["docker", "compose", "-p", lab.project])
+    for tor, measure in ((False, False), (True, True)):
+        with pytest.raises(ValueError):
+            lab.start(tor=tor, measure=measure)
+    assert not calls
+    lab.start(tor=True, measure=False)
+    assert lab.built == {"transport", "shop"} and not lab.ports
+    lab.stop()
+    assert [row[-1] for row in calls if "build" in row] == ["shop", "transport"]
+    assert not any(set(call) & {"up", "down", "port"} for call in calls)

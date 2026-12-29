@@ -18,6 +18,18 @@ def local(site, monkeypatch):
     ids = fresh.images | {"app": "d" * 64, "gateway": "b" * 64}
     before = Deployment(config=site.config, builds=ids, images=ids)
     calls, builds = [], []
+    lanes = dict.fromkeys(site.config.listeners, "a")
+
+    def relay(_, d, ingress, action, *args):
+        if action == "current":
+            return lanes[ingress]
+        if action == "move":
+            assert lanes[ingress] == args[0] and args[0] != args[1]
+            lanes[ingress] = args[1]
+        else:
+            assert action in ("probe", "attach") and args == (d.lane(ingress),)
+        return "ok"
+
     labels = {key[:24]: key for key in (*ids.values(), *fresh.images.values())}
 
     def label(_, image):
@@ -27,6 +39,10 @@ def local(site, monkeypatch):
     def invoke(_, d, *args, **kw):
         if args == ("ps", "--all", "--quiet"):
             calls.append("check-stop")
+            return ""
+        if args[0] == "rm":
+            assert all(lane != d.lane(i) for i, lane in lanes.items())
+            assert set(args[3:]) == {d.gateway(i) for i in lanes}
             return ""
         assert args[0] == "up"
         calls.append(d)
@@ -41,6 +57,8 @@ def local(site, monkeypatch):
     monkeypatch.setattr(Engine, "label", label)
     monkeypatch.setattr(Engine, "invoke", invoke)
     monkeypatch.setattr(Engine, "build", build)
+    monkeypatch.setattr(Engine, "relay", relay)
+    monkeypatch.setattr(Engine, "owned", lambda *_: ("a" * 64, None))
     monkeypatch.setattr(Engine, "ports", lambda *_: {})
     monkeypatch.setattr(
         health,

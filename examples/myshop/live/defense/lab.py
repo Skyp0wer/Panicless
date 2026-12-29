@@ -29,7 +29,7 @@ sha256sum setup.conf modsecurity-override.conf unicode.mapping owasp-crs/crs-set
 
 def checked(process):
     if process.returncode:
-        raise OSError("MyShop container command failed")
+        raise isolated.CommandFailed("MyShop container command failed")
     return process.stdout
 
 

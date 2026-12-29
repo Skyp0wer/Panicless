@@ -149,6 +149,151 @@ def test_stale_data_no_target_or_tracing_text_in_errors(tmp_path, monkeypatch, c
     assert exc.value.code == 2
 
 
+def step_sample(*, slow=False, partial=False, mode=b"pall", checkout=True):
+    m = Monitor(State(scope=SCOPE), 100)
+    for i in range(10 * SIZE + int(partial)):
+        action = (b"checkout", b"export")[i % SIZE] if i % SIZE < 2 else b"catalog"
+        if not checkout and action == b"checkout":
+            action = b"catalog"
+        data = GOOD.replace(b"catalog", action).replace(b"v1|", b"v2|")
+        if slow and i // SIZE == 8:
+            data = data.replace(b"0.019", b"0.140")
+        m.receive(data + f"|{i + 1}".encode(), 100 + i / 100)
+    pulse = PULSE.replace(b"pulse", mode).replace(b"v1|", b"v2|")
+    m.receive(pulse + f"|{201 + int(partial)}".encode(), 103)
+    return m.snapshot(103)
+
+
+@pytest.mark.parametrize("kind", ["slow", "partial", "controls", "gap", "count", "phase", "ok"])
+def test_failed_learning_step_keeps_bounded_indicators(tmp_path, monkeypatch, capsys, kind):
+    snapshot = step_sample(
+        slow=kind == "slow",
+        partial=kind == "partial",
+        mode=b"pcsv" if kind == "controls" else b"pall",
+    )
+    expected = dict(
+        groups=11 if kind == "count" else 10,
+        learned=10,
+        phase="watch" if kind == "phase" else "normal",
+        gaps=int(kind == "gap"),
+    )
+
+    def command(*args):
+        return SimpleNamespace(
+            returncode=0, stdout=snapshot.model_dump_json(), stderr="private-cookie-example"
+        )
+
+    def exercise(base, info):
+        info["stage"] = "проверка потока"
+        assert (
+            runner.step(
+                command, "stable", expected["groups"], expected["phase"], 10, gaps=expected["gaps"]
+            )
+            == snapshot
+        )
+        info.update(requests=200, alerts=[0], paused={"export": 0}, stage="готово")
+
+    monkeypatch.setattr(runner, "exercise", exercise)
+    dest = tmp_path / "test"
+    assert live.run("traffic-test", dest) == (0 if kind == "ok" else 2)
+    raw = (dest / "traffic-test.json").read_text()
+    out, err = capsys.readouterr()
+    assert not any(
+        key in raw + out + err
+        for key in (
+            "private-cookie-example",
+            "/api/",
+            SCOPE,
+            "panicless:",
+            '"values"',
+            '"reviews"',
+            '"survey"',
+        )
+    )
+    info = json.loads(raw)
+    if kind == "ok":
+        assert "mismatch" not in info and info["exit"] == 0 and not err
+        return
+    assert info["exit"] == 2 and "проверка потока" in err
+    detail = info["mismatch"]
+    assert detail["expected"] == expected
+    actual = detail["observed"]
+    assert actual["groups"] == 10 and actual["gaps"] == 0 and actual["phase"] == "normal"
+    assert actual["partial"] == int(kind == "partial")
+    assert actual["orders_guard"] == (kind != "controls")
+    assert actual["learned"] == 10 - int(kind == "slow")
+    assert actual["excluded"] == int(kind == "slow")
+    assert detail["recent"] == (
+        [dict(group=9, phase="watch", metrics=["latency"])] if kind == "slow" else []
+    )
+
+
+@pytest.mark.parametrize("broken", ["foreign", "malformed"])
+def test_untrusted_or_foreign_sample_never_becomes_a_diagnosis(tmp_path, monkeypatch, broken):
+    data = step_sample().model_dump()
+    if broken == "foreign":
+        data["state"]["scope"] = ONION_SCOPE
+    else:
+        data["state"]["history"][-1]["phase"] = "private-cookie-example"
+
+    def exercise(base, info):
+        runner.step(
+            lambda *args: SimpleNamespace(returncode=0, stdout=json.dumps(data)),
+            "stable",
+            10,
+            "normal",
+            10,
+        )
+
+    monkeypatch.setattr(runner, "exercise", exercise)
+    dest = tmp_path / "test"
+    assert live.run("traffic-test", dest) == 2
+    raw = (dest / "traffic-test.json").read_text()
+    assert "private-cookie-example" not in raw and "mismatch" not in json.loads(raw)
+
+
+def test_mismatched_sale_step_is_visible_even_without_a_learning_alert(tmp_path, monkeypatch):
+    s = step_sample(checkout=False)
+
+    def exercise(base, info):
+        runner.step(
+            lambda *args: SimpleNamespace(returncode=0, stdout=s.model_dump_json()),
+            "stable",
+            10,
+            "normal",
+            10,
+        )
+
+    monkeypatch.setattr(runner, "exercise", exercise)
+    dest = tmp_path / "test"
+    assert live.run("traffic-test", dest) == 2
+    info = json.loads((dest / "traffic-test.json").read_text())
+    assert info["mismatch"]["observed"]["unexpected_visits"] == list(range(1, 11))
+    assert not info["mismatch"]["recent"]
+
+
+def test_long_series_retains_only_the_validated_delivery_indicators(monkeypatch, tmp_path):
+    from bench import weak_shop
+
+    source = step_sample(partial=True)
+
+    def run(base, info):
+        info["stage"] = "groups-16"
+        runner.sample(
+            lambda *args: SimpleNamespace(returncode=0, stdout=source.model_dump_json()), "variable"
+        )
+
+    monkeypatch.setattr(weak_shop, "ROOT", tmp_path)
+    monkeypatch.setattr(weak_shop, "run", run)
+    assert weak_shop.main() == 2
+    (result,) = tmp_path.glob("reports/measurements/*/weak-shop.json")
+    data = json.loads(result.read_text())
+    assert data["stage"] == "groups-16" and not data["complete"]
+    assert data["mismatch"]["expected"] == {"gaps": 0}
+    assert data["mismatch"]["observed"]["partial"] == 1
+    assert "unexpected_visits" not in data["mismatch"]["observed"]
+
+
 def test_isolated_runner_never_stops_permanent_shop_on_failure(monkeypatch):
     commands = []
 

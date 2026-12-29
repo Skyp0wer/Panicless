@@ -84,11 +84,11 @@ def test_new_demo_no_side_effects(tmp_path, local, monkeypatch, capsys):
     assert before["source"] == "demo" and before["ingress"] == ["web"]
     assert before["compose"] == "2.39.0" and not before["upgrade_docker"]
     assert not before["protection_checked"] and not before["offline_ready"]
-    assert before["missing"] == ["gateway", "observer", "app"]
+    assert before["missing"] == ["gateway", "observer", "relay", "app"]
     after = cli(monkeypatch, capsys, "--offline", status=2)
     assert after["missing"] == before["missing"]
     assert not list(tmp_path.iterdir())
-    assert len(local["calls"]) == 12
+    assert len(local["calls"]) == 14
 
 
 @pytest.mark.parametrize("custom", [True, False])
@@ -104,7 +104,7 @@ def test_cached_managed_service(tmp_path, local, monkeypatch, capsys, custom):
     assert result["offline_ready"] and not result["missing"]
     assert result["source"] == "settings" and result["ingress"] == ["onion"]
     assert output.read_bytes() == original and list(tmp_path.iterdir()) == [output]
-    assert sum(c[:2] == ["image", "inspect"] for c in local["calls"]) == 2
+    assert sum(c[:2] == ["image", "inspect"] for c in local["calls"]) == 3
     key = next(iter(local["cached"]))
     local["cached"][key] = "sha256:" + "1" * 64 + " " + "2" * 64
     assert "Метка" in cli(monkeypatch, capsys, *option, status=2)["error"]

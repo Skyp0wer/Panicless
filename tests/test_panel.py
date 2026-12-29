@@ -96,6 +96,61 @@ def health_rows():
     ]
 
 
+@pytest.mark.parametrize("role", ROLES)
+def test_live_progress_and_legacy_reading_compatibility(local, role):
+    site = local.site
+    old = activate(local)
+    ids = {**old.images, "relay": "c" * 64}
+    active = old.model_copy(update={"images": ids, "builds": ids})
+    rows = health_rows()
+    for row in rows:
+        row.update(
+            partial=2,
+            discarded=1,
+            excluded=0,
+            warmup_remaining=4,
+            recovery_remaining=0,
+            timing_only=False,
+        )
+    rows[0].update(
+        requests=149,
+        groups=7,
+        partial=5,
+        discarded=4,
+        excluded=2,
+        warmup_remaining=0,
+        learning="ready",
+        open_alert=True,
+        alerts=1,
+        recovery_remaining=2,
+        timing_only=True,
+    )
+    pulse.remember(site, old, rows)
+    assert '"progress"' not in (site.data / "pulse.json").read_text()
+    save_file(site.data / "running.json", encode(active.model_dump()))
+    pulse.remember(site, active, rows)
+    get, _ = bind(local, role)
+    body = get()
+    assert "в текущей группе 2 · вне групп 1" in body
+    assert "в текущей группе 5 · вне групп 4" in body
+    assert body.count("до эталона нужно групп 4") == 1
+    assert body.count("спокойных групп подряд — 2") == 1
+    assert body.count("только темп или задержка") == 1
+    for signal, message in [
+        ("pace", "Вырос темп запросов."),
+        ("latency", "Выросло время обработки у шлюза (p90)."),
+        ("both", "Выросли темп запросов и время обработки у шлюза (p90)."),
+    ]:
+        rows[0]["timing_signal"] = signal
+        pulse.remember(site, active, rows)
+        updated = get()
+        assert updated.count(message) == 1 and "только темп или задержка" not in updated
+    for bad in [dict(timing_signal="other"), dict(timing_only=False, timing_signal="pace")]:
+        with pytest.raises(ValueError):
+            pulse.remember(site, active, [rows[0] | bad, rows[1]])
+    assert "NO_SECRET" not in body and "43210" not in body
+
+
 def test_empty_state_before_first_deployment_and_private_admin_only(local, monkeypatch):
     get, post = bind(local)
     assert "До первого выпуска" in get()

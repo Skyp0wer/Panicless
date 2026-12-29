@@ -7,8 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..inputs import CONFIG_LIMIT, present, read_input, unique_json
-from .bundle import Context, contexts, tag
-from .compose import Deployment, image_name
+from .bundle import CRS, Context, contexts, tag
+from .compose import OWNER_CLIENT, Deployment, image_name
 from .settings import SetupError, Site, encode, save_file
 
 
@@ -32,6 +32,10 @@ def _loopback_port(raw: str, inside: int, requested: int) -> int | None:
         return None
     port = int(value)
     return port if 1024 <= port <= 65535 and requested in (0, port) else None
+
+
+class IngressBusy(SetupError):
+    """The old gateway is serving a connection beyond the drain deadline."""
 
 
 class Engine:
@@ -231,8 +235,23 @@ class Engine:
                 for i in self.site.config.listeners
             )
         )
+        alternates = []
+        if previous and previous.routed and "relay" in images:
+            alternates = sorted(set(previous.alternates) & set(self.site.config.listeners))
+            if (
+                keep_example
+                and previous.config == self.site.config
+                and previous.images["relay"] == images["relay"]
+                and (
+                    previous.images["gateway"] != images["gateway"]
+                    or previous.builds["gateway"] != builds["gateway"]
+                )
+            ):
+                alternates = previous.rotated(self.site.config.listeners)
         return Deployment(
             config=self.site.config,
+            crs=CRS,
+            alternates=alternates,
             builds=builds,
             images=images,
             policies=previous.policies if consistent else {},
@@ -263,42 +282,101 @@ class Engine:
             "{{.Name}}",
         ).splitlines()
         for name in names:
-            if re.fullmatch(re.escape(self.site.project) + r"_profile-[a-f0-9]{20}", name):
+            if re.fullmatch(
+                re.escape(self.site.project) + r"_(?:profile-[a-f0-9]{20}|slot-[ab]-(?:web|onion))",
+                name,
+            ):
                 self.run("volume", "rm", name)
 
-    def ports(self, deployment: Deployment, ingress: str):
+    def owned(self, deployment: Deployment, key: str, ingress: str, *, exited=False):
+        if exited and not (key == "gateway" and deployment.routed):
+            raise ValueError("Only a stopped private gateway can be checked")
         settings = deployment.spec(self.site)["services"]
+        service = deployment.gateway(ingress) if key == "gateway" else key + "-" + ingress
+        if service not in settings:
+            raise ValueError("Unknown listener")
+        extra = ["--all"] if exited else []
+        ident = self.invoke(deployment, "ps", *extra, "--quiet", service, optional=True)
+        if not re.fullmatch(r"[a-f0-9]{64}", ident):
+            return None
+        # Verify image, owner, settings and loopback binding BEFORE contacting a port.
+        template = (
+            '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} '
+            '{{index .Config.Labels "com.docker.compose.service"}} '
+            '{{index .Config.Labels "io.panicless.ingress"}} '
+            '{{index .Config.Labels "io.panicless.settings"}} '
+            + (
+                "{{.State.Status}} {{json .HostConfig.PortBindings}}"
+                if exited
+                else "{{json .NetworkSettings.Ports}}"
+            )
+        )
+        info = self.run(
+            "inspect", "--type", "container", "--format", template, ident, optional=True
+        )
+        expected = (
+            f"sha256:{deployment.images[key]} {self.site.project} {service} {ingress} "
+            + settings[service]["labels"]["io.panicless.settings"]
+            + " "
+        )
+        if not info.startswith(expected):
+            return None
+        raw = info[len(expected) :]
+        if exited:
+            # A missing inspection, a running worker, or a stale service name is
+            # never permission to bypass state transfer during recovery.
+            return (ident, None) if raw == "exited {}" else None
+        if key == "gateway" and deployment.routed:
+            try:
+                ports = unique_json(raw)
+            except ValueError:
+                return None
+            if isinstance(ports, dict) and all(v in (None, []) for v in ports.values()):
+                return ident, None
+            return None
+        listener = deployment.config.listeners[ingress]
+        inside, requested = (
+            (8090, listener.panel_port) if key == "observer" else (8080, listener.port)
+        )
+        value = _loopback_port(raw, inside, requested)
+        return (ident, value) if value is not None else None
+
+    def relay(self, deployment: Deployment, ingress: str, *args: str):
+        owned = self.owned(deployment, "relay", ingress)
+        if not owned:
+            raise SetupError("Не удалось подтвердить постоянный вход.")
+        # Select the gateway pin from the verified target, including on rollback.
+        if args and args[0] in ("probe", "move", "policy", "attach", "rescue"):
+            args = (*args, deployment.crs)
+        reply = self._control(owned[0], *args)
+        if args and args[0] in ("move", "policy") and reply == "busy":
+            raise IngressBusy(f"Вход {ingress} всё ещё занят.")
+        return reply
+
+    def _control(self, ident, *args):
+        return self.run("exec", ident, *OWNER_CLIENT, *args, timeout=25)
+
+    def ports(self, deployment: Deployment, ingress: str):
         ports = {}
-        for key, inside in (("gateway", 8080), ("observer", 8090)):
-            service = key + "-" + ingress
-            if service not in settings:
-                raise ValueError("Unknown listener")
-            ident = self.invoke(deployment, "ps", "--quiet", service, optional=True)
-            if not re.fullmatch(r"[a-f0-9]{64}", ident):
-                continue
-            # Verify image, owner, settings and loopback binding BEFORE contacting a port.
-            template = (
-                '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} '
-                '{{index .Config.Labels "com.docker.compose.service"}} '
-                '{{index .Config.Labels "io.panicless.ingress"}} '
-                '{{index .Config.Labels "io.panicless.settings"}} '
-                "{{json .NetworkSettings.Ports}}"
-            )
-            info = self.run(
-                "inspect", "--type", "container", "--format", template, ident, optional=True
-            )
-            expected = (
-                f"sha256:{deployment.images[key]} {self.site.project} {service} {ingress} "
-                + settings[service]["labels"]["io.panicless.settings"]
-                + " "
-            )
-            if not info.startswith(expected):
-                continue
-            listener = deployment.config.listeners[ingress]
-            requested = listener.port if key == "gateway" else listener.panel_port
-            if (value := _loopback_port(info[len(expected) :], inside, requested)) is not None:
-                ports[key] = value
+        if result := self.owned(deployment, "observer", ingress):
+            ports["observer"] = result[1]
+        if edge := self.owned(deployment, "gateway", ingress):
+            if deployment.routed:
+                binding = self.owned(deployment, "relay", ingress)
+                if binding and self._control(binding[0], "current") == deployment.lane(ingress):
+                    ports["gateway"] = binding[1]
+            else:
+                ports["gateway"] = edge[1]
         return ports
+
+    def attach(self, deployment):
+        if not deployment.routed:
+            return
+        for ingress in sorted(deployment.config.listeners):
+            if not self.owned(deployment, "gateway", ingress) or (
+                self.relay(deployment, ingress, "attach", deployment.lane(ingress)) != "ok"
+            ):
+                raise SetupError("Не удалось связать проверенный шлюз и вход.")
 
 
 def receipt(site: Site, name: str = "running") -> Deployment | None:
@@ -336,6 +414,7 @@ def activate(engine: Engine, deployment: Deployment):
             "--remove-orphans",
             timeout=120,
         )
+        engine.attach(deployment)
     except (OSError, SetupError):
         if previous is None:
             engine.invoke(deployment, "down", timeout=100, optional=True)
@@ -353,6 +432,7 @@ def activate(engine: Engine, deployment: Deployment):
                 "--remove-orphans",
                 timeout=120,
             )
+            engine.attach(previous)
         raise
     if previous is not None and previous != deployment:
         save_file(site.data / "previous.json", encode(previous.model_dump()))
